@@ -38,6 +38,9 @@ PAIR_WINDOW_S: Final[float] = 3.0
 # NotifyInput code (0x02 / 0x0C) arrived first. Observed: short 130-220 ms, long >= 1.9 s.
 LONG_PRESS_MS: Final[int] = 500
 
+# Bound the invocation copy-suppression table against pathological floods.
+MAX_SEEN_INVOCATIONS: Final[int] = 4096
+
 _SOURCE_BUTTON: Final[str] = "button_event"
 _SOURCE_INPUT: Final[str] = "notify_input"
 
@@ -159,6 +162,10 @@ class SwitchEventStreamDecoder:
         key = (frame.origin, frame.opcode, frame.target, bytes(frame.payload))
         if key in self._seen:
             return True
+        if len(self._seen) >= MAX_SEEN_INVOCATIONS:
+            # Drop the oldest entry (dict preserves insertion order) to bound memory.
+            oldest = next(iter(self._seen))
+            del self._seen[oldest]
         self._seen[key] = now + max(COPY_WINDOW_S, (frame.flags >> 11) & 15)
         return False
 

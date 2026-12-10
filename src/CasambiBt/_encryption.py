@@ -1,6 +1,7 @@
 import logging
 from binascii import b2a_hex as b2a
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.ciphers import Cipher
 from cryptography.hazmat.primitives.ciphers.algorithms import AES
 from cryptography.hazmat.primitives.ciphers.modes import CBC, ECB
@@ -48,6 +49,8 @@ class Encryptor:
             f"Decrypting packet: {b2a(packet)} of len {len(packet)} with nonce {b2a(nonce)}"
         )
         packet = bytes(packet)
+        if len(packet) < headerLen + 16 or len(nonce) != 16:
+            raise InvalidSignature("Packet or nonce too short for verification.")
         ciphertext, packetMac = packet[0:-16], packet[-16:]
 
         # Always decrypt for timing reasons

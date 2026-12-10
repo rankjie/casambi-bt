@@ -86,6 +86,13 @@ class _LogBurstLimiter:
 MIN_VERSION: Final[int] = 10
 MAX_VERSION: Final[int] = 11
 
+# Generous defaults so slow ESPHome BLE proxies never falsely time out while
+# wedged proxies/nodes always fail cleanly instead of hanging forever.
+HANDSHAKE_TIMEOUT: Final[float] = 15.0
+GATT_OP_TIMEOUT: Final[float] = 15.0
+DISCONNECT_TIMEOUT: Final[float] = 10.0
+CALLBACK_QUEUE_MAXSIZE: Final[int] = 2048
+
 
 class CasambiClient:
     def __init__(
@@ -129,6 +136,10 @@ class CasambiClient:
         self._receiveDiagnosticCallback = receiveDiagnosticCallback
         self._disconnectedCallback = disonnectedCallback
         self._activityLock = asyncio.Lock()
+        self._handshakeTimeout: float = HANDSHAKE_TIMEOUT
+        self._gattOpTimeout: float = GATT_OP_TIMEOUT
+        self._disconnectTimeout: float = DISCONNECT_TIMEOUT
+        self._exchStep: int = 0
 
         # Determined at runtime by inspecting GATT services/characteristics.
         self._protocolMode: ProtocolMode | None = None
@@ -177,6 +188,124 @@ class CasambiClient:
     def protocolMode(self) -> ProtocolMode | None:
         return self._protocolMode
 
+    @property
+    def is_link_alive(self) -> bool:
+        """Return True when authenticated and the underlying GATT transport & worker are healthy."""
+        if self._connectionState != ConnectionState.AUTHENTICATED:
+            return False
+        if self._gattClient is not None and not getattr(
+            self._gattClient, "is_connected", True
+        ):
+            return False
+        if self._callbackTask is not None and self._callbackTask.done():
+            return False
+        return True
+
+    def _is_ble_disconnect_error(self, exc: BaseException) -> bool:
+        if self._gattClient is not None and not getattr(
+            self._gattClient, "is_connected", True
+        ):
+            return True
+        if isinstance(exc, (EOFError, ConnectionError, TimeoutError, asyncio.TimeoutError)):
+            return True
+        if isinstance(exc, BleakError):
+            msg = (
+                " ".join(str(a) for a in exc.args).lower()
+                if exc.args
+                else str(exc).lower()
+            )
+            return any(
+                needle in msg
+                for needle in (
+                    "not connected",
+                    "disconnected",
+                    "connection",
+                    "closed",
+                    "eof",
+                    "timed out",
+                    "timeout",
+                )
+            )
+        return False
+
+    async def _disconnect_gatt_bounded(self, gatt_client: BleakClient | None) -> None:
+        if gatt_client is None:
+            return
+        if not getattr(gatt_client, "is_connected", False):
+            return
+        try:
+            await asyncio.wait_for(
+                gatt_client.disconnect(), timeout=self._disconnectTimeout
+            )
+        except TimeoutError:
+            self._logger.warning(
+                "Timed out disconnecting BleakClient for %s after %.1fs.",
+                self.address,
+                self._disconnectTimeout,
+            )
+        except Exception:
+            self._logger.error("Failed to disconnect BleakClient.", exc_info=True)
+
+    async def _handle_transport_loss(self, reason: str) -> None:
+        """Mark the link down after a failed/timed-out GATT operation and free stuck slots."""
+        previous_state = self._connectionState
+        if self._classicNoRxTask is not None:
+            self._classicNoRxTask.cancel()
+            self._classicNoRxTask = None
+        gatt_client = self._gattClient
+        self._gattClient = None  # type: ignore[assignment]
+        if previous_state == ConnectionState.AUTHENTICATED:
+            self._logger.warning(
+                "BLE transport lost for %s (%s).", self.address, reason
+            )
+            self._connectionState = ConnectionState.NONE
+            await self._disconnect_gatt_bounded(gatt_client)
+            try:
+                self._disconnectedCallback()
+            except Exception:
+                self._logger.error(
+                    "Exception in disconnectedCallback after transport loss.",
+                    exc_info=True,
+                )
+        elif previous_state != ConnectionState.NONE:
+            self._logger.warning(
+                "BLE transport lost during handshake for %s (%s).",
+                self.address,
+                reason,
+            )
+            self._connectionState = ConnectionState.ERROR
+            self._notifySignal.set()
+            await self._disconnect_gatt_bounded(gatt_client)
+
+    async def _cleanup_failed_connect(self) -> None:
+        """Tear down partially established BLE resources if connect() fails."""
+        self._connectionState = ConnectionState.NONE
+        self._exchStep = 0
+        self._notifySignal.set()
+        if self._classicNoRxTask is not None:
+            self._classicNoRxTask.cancel()
+            try:
+                await self._classicNoRxTask
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+            finally:
+                self._classicNoRxTask = None
+        if self._callbackTask is not None:
+            self._callbackTask.cancel()
+            try:
+                await self._callbackTask
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+            finally:
+                self._callbackTask = None
+        gatt_client = self._gattClient
+        self._gattClient = None  # type: ignore[assignment]
+        await self._disconnect_gatt_bounded(gatt_client)
+
     def _checkProtocolVersion(self, version: int, *, source: str = "unknown") -> None:
         if version < MIN_VERSION:
             # Legacy protocol versions are intentionally allowed. We keep this check as a warning
@@ -204,9 +333,11 @@ class CasambiClient:
 
         self._logger.info(f"Connection to {self.address}")
 
-        # Reset packet counters
+        # Reset packet counters and handshake state
         self._outPacketCount = 2
         self._inPacketCount = 1
+        self._exchStep = 0
+        self._notifySignal.clear()
 
         # Reset protocol-specific state (important for reconnects).
         self._protocolMode = None
@@ -224,11 +355,27 @@ class CasambiClient:
         if self._classicNoRxTask is not None:
             self._classicNoRxTask.cancel()
             self._classicNoRxTask = None
+        if self._callbackTask is not None:
+            self._callbackTask.cancel()
+            try:
+                await self._callbackTask
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+            finally:
+                self._callbackTask = None
 
-        # Reset callback queue
-        self._callbackQueue = asyncio.Queue()
-        self._callbackTask = asyncio.create_task(self._processCallbacks())
+        # Reset callback queue (task is started after BLE link is established).
+        self._callbackQueue = asyncio.Queue(maxsize=CALLBACK_QUEUE_MAXSIZE)
 
+        try:
+            await self._connect_and_probe()
+        except BaseException:
+            await asyncio.shield(self._cleanup_failed_connect())
+            raise
+
+    async def _connect_and_probe(self) -> None:
         # To use bleak_retry_connector we need to have a BLEDevice so get one if we only have the address.
         device = (
             self._address_or_devive
@@ -287,6 +434,7 @@ class CasambiClient:
 
         self._logger.info(f"Connected to {self.address}")
         self._connectionState = ConnectionState.CONNECTED
+        self._callbackTask = asyncio.create_task(self._processCallbacks())
 
         # Detect protocol mode.
         #
@@ -342,7 +490,10 @@ class CasambiClient:
 
         classic_hash: bytes | None = None
         try:
-            classic_hash = await self._gattClient.read_gatt_char(CASA_CLASSIC_HASH_CHAR_UUID)
+            classic_hash = await asyncio.wait_for(
+                self._gattClient.read_gatt_char(CASA_CLASSIC_HASH_CHAR_UUID),
+                timeout=self._gattOpTimeout,
+            )
             ca51_prefix = b2a(classic_hash[:10]) if classic_hash else None
             if self._logger.isEnabledFor(logging.DEBUG):
                 self._logger.debug(
@@ -350,11 +501,15 @@ class CasambiClient:
                     0 if classic_hash is None else len(classic_hash),
                     ca51_prefix,
                 )
+        except TimeoutError as e:
+            raise BluetoothError("Timed out reading Classic hash characteristic.") from e
         except Exception as e:
             classic_hash = None
             ca51_err = type(e).__name__
             if self._logger.isEnabledFor(logging.DEBUG):
                 self._logger.debug("[CASAMBI_GATT_PROBE] read ca51 fail err=%s", ca51_err)
+            if not getattr(self._gattClient, "is_connected", True):
+                raise BluetoothError("Disconnected while probing GATT characteristics.") from e
 
         if classic_hash and len(classic_hash) >= 8:
             self._protocolMode = ProtocolMode.CLASSIC
@@ -398,11 +553,16 @@ class CasambiClient:
             if "bluez" in notify_params:
                 notify_kwargs["bluez"] = {"use_start_notify": True}
             try:
-                await self._gattClient.start_notify(
-                    CASA_CLASSIC_DATA_CHAR_UUID,
-                    self._queueCallback,
-                    **notify_kwargs,
+                await asyncio.wait_for(
+                    self._gattClient.start_notify(
+                        CASA_CLASSIC_DATA_CHAR_UUID,
+                        self._queueCallback,
+                        **notify_kwargs,
+                    ),
+                    timeout=self._gattOpTimeout,
                 )
+            except TimeoutError as e:
+                raise BluetoothError("Timed out subscribing to Classic CA52 notifications.") from e
             except Exception as e:
                 ca52_notify_err = type(e).__name__
                 # Some firmwares may expose Classic signing on the EVO UUID instead.
@@ -425,10 +585,13 @@ class CasambiClient:
                 self._classicNotifyCharUuids.add(CASA_CLASSIC_DATA_CHAR_UUID.lower())
                 # Some Classic firmwares also expose state/config notifications on CA53.
                 try:
-                    await self._gattClient.start_notify(
-                        CASA_CLASSIC_CA53_CHAR_UUID,
-                        self._queueCallback,
-                        **notify_kwargs,
+                    await asyncio.wait_for(
+                        self._gattClient.start_notify(
+                            CASA_CLASSIC_CA53_CHAR_UUID,
+                            self._queueCallback,
+                            **notify_kwargs,
+                        ),
+                        timeout=self._gattOpTimeout,
                     )
                 except Exception as e:
                     ca53_notify_err = type(e).__name__
@@ -469,7 +632,10 @@ class CasambiClient:
         # Conformant devices can expose the Classic signed channel on the EVO-style UUID too.
         first: bytes | None = None
         try:
-            first = await self._gattClient.read_gatt_char(CASA_AUTH_CHAR_UUID)
+            first = await asyncio.wait_for(
+                self._gattClient.read_gatt_char(CASA_AUTH_CHAR_UUID),
+                timeout=self._gattOpTimeout,
+            )
             auth_prefix = b2a(first[:10]) if first else None
             if self._logger.isEnabledFor(logging.DEBUG):
                 self._logger.debug(
@@ -478,11 +644,15 @@ class CasambiClient:
                     None if not first else f"0x{first[0]:02x}",
                     auth_prefix,
                 )
+        except TimeoutError as e:
+            raise BluetoothError("Timed out reading auth characteristic.") from e
         except Exception as e:
             first = None
             auth_err = type(e).__name__
             if self._logger.isEnabledFor(logging.DEBUG):
                 self._logger.debug("[CASAMBI_GATT_PROBE] read auth fail err=%s", auth_err)
+            if not getattr(self._gattClient, "is_connected", True):
+                raise BluetoothError("Disconnected while probing auth characteristic.") from e
 
         if first and len(first) >= 2 and first[0] == 0x01:
             # EVO NodeInfo packet starts with 0x01.
@@ -561,7 +731,10 @@ class CasambiClient:
 
             # Probe mapped Classic CA51 (0002) for diagnostics; some firmwares use it for time/config.
             try:
-                v = await self._gattClient.read_gatt_char(CASA_CLASSIC_CONFORMANT_CA51_CHAR_UUID)
+                v = await asyncio.wait_for(
+                    self._gattClient.read_gatt_char(CASA_CLASSIC_CONFORMANT_CA51_CHAR_UUID),
+                    timeout=self._gattOpTimeout,
+                )
                 c0002_prefix = b2a(v[:10]) if v else None
                 if self._logger.isEnabledFor(logging.DEBUG):
                     self._logger.debug(
@@ -577,15 +750,18 @@ class CasambiClient:
                         c0002_err,
                     )
 
-            notify_kwargs: dict[str, Any] = {}
+            notify_kwargs = {}
             notify_params = inspect.signature(self._gattClient.start_notify).parameters
             if "bluez" in notify_params:
                 notify_kwargs["bluez"] = {"use_start_notify": True}
             try:
-                await self._gattClient.start_notify(
-                    CASA_AUTH_CHAR_UUID,
-                    self._queueCallback,
-                    **notify_kwargs,
+                await asyncio.wait_for(
+                    self._gattClient.start_notify(
+                        CASA_AUTH_CHAR_UUID,
+                        self._queueCallback,
+                        **notify_kwargs,
+                    ),
+                    timeout=self._gattOpTimeout,
                 )
             except Exception as e:
                 ca52_notify_err = type(e).__name__
@@ -594,10 +770,13 @@ class CasambiClient:
 
             # Probe mapped Classic CA53 (0003) notify: some firmwares may emit state/config here.
             try:
-                await self._gattClient.start_notify(
-                    CASA_CLASSIC_CONFORMANT_CA53_CHAR_UUID,
-                    self._queueCallback,
-                    **notify_kwargs,
+                await asyncio.wait_for(
+                    self._gattClient.start_notify(
+                        CASA_CLASSIC_CONFORMANT_CA53_CHAR_UUID,
+                        self._queueCallback,
+                        **notify_kwargs,
+                    ),
+                    timeout=self._gattOpTimeout,
                 )
             except Exception as e:
                 c0003_notify_err = type(e).__name__
@@ -675,6 +854,16 @@ class CasambiClient:
             self._logger.debug("Classic no-RX watchdog failed.", exc_info=True)
 
     def _on_disconnect(self, client: BleakClient) -> None:
+        if (
+            self._gattClient is not None
+            and client is not None
+            and client is not self._gattClient
+        ):
+            self._logger.debug(
+                "Ignoring disconnect callback from stale BleakClient for %s.",
+                self.address,
+            )
+            return
         previous_state = self._connectionState
         if previous_state != ConnectionState.NONE:
             self._logger.info(f"Received disconnect callback from {self.address}")
@@ -686,7 +875,12 @@ class CasambiClient:
             # eager task), so they must already see the link as down.
             self._connectionState = ConnectionState.NONE
             self._logger.debug("Executing disconnect callback.")
-            self._disconnectedCallback()
+            try:
+                self._disconnectedCallback()
+            except Exception:
+                self._logger.error(
+                    "Exception occurred in disconnectedCallback.", exc_info=True
+                )
         elif previous_state != ConnectionState.NONE:
             # Wake exchangeKey/authenticate waiters so a mid-handshake disconnect
             # raises instead of leaving the reconnect task stuck forever.
@@ -701,7 +895,18 @@ class CasambiClient:
         await self._activityLock.acquire()
         try:
             # Initiate communication with device
-            firstResp = await self._gattClient.read_gatt_char(CASA_AUTH_CHAR_UUID)
+            try:
+                firstResp = await asyncio.wait_for(
+                    self._gattClient.read_gatt_char(CASA_AUTH_CHAR_UUID),
+                    timeout=self._gattOpTimeout,
+                )
+            except TimeoutError as err:
+                self._connectionState = ConnectionState.ERROR
+                raise BluetoothError("Timed out reading NodeInfo during key exchange.") from err
+            except BleakError as err:
+                self._connectionState = ConnectionState.ERROR
+                raise BluetoothError(err.args) from err
+
             if self._logger.isEnabledFor(logging.DEBUG):
                 self._logger.debug(
                     "[CASAMBI_EVO_NODEINFO_RAW] len=%d prefix=%s",
@@ -750,23 +955,50 @@ class CasambiClient:
             if "bluez" in notify_params:
                 notify_kwargs["bluez"] = {"use_start_notify": True}
 
-            await self._gattClient.start_notify(
-                CASA_AUTH_CHAR_UUID,
-                self._queueCallback,
-                **notify_kwargs,
-            )
+            self._notifySignal.clear()
+            self._exchStep = 1
+            try:
+                await asyncio.wait_for(
+                    self._gattClient.start_notify(
+                        CASA_AUTH_CHAR_UUID,
+                        self._queueCallback,
+                        **notify_kwargs,
+                    ),
+                    timeout=self._gattOpTimeout,
+                )
+            except TimeoutError as err:
+                self._exchStep = 0
+                self._connectionState = ConnectionState.ERROR
+                raise BluetoothError("Timed out starting notify during key exchange.") from err
+            except BleakError as err:
+                self._exchStep = 0
+                self._connectionState = ConnectionState.ERROR
+                raise BluetoothError(err.args) from err
         finally:
             self._activityLock.release()
 
         # Wait for key exchange, will get notified by _exchNotifyCallback
-        await self._notifySignal.wait()
+        try:
+            await asyncio.wait_for(
+                self._notifySignal.wait(), timeout=self._handshakeTimeout
+            )
+        except TimeoutError as err:
+            self._exchStep = 0
+            self._connectionState = ConnectionState.ERROR
+            raise ProtocolError("Timed out waiting for key exchange initiation.") from err
+
         await self._activityLock.acquire()
         try:
             self._notifySignal.clear()
-            if self._connectionState == ConnectionState.ERROR:
+            if (
+                self._connectionState != ConnectionState.CONNECTED
+                or not hasattr(self, "_pubKey")
+            ):
+                self._exchStep = 0
                 raise ProtocolError("Invalid key exchange initiation.")
 
             # Respond to key exchange
+            self._exchStep = 2
             pubNums = self._pubKey.public_numbers()
             # Match the network-client trailer in Android 3.21.0 lr.k0().
             keyExchResponse = struct.pack(
@@ -777,16 +1009,37 @@ class CasambiClient:
                 0x0D,
                 0x1,
             )
-            await self._gattClient.write_gatt_char(CASA_AUTH_CHAR_UUID, keyExchResponse)
+            try:
+                await asyncio.wait_for(
+                    self._gattClient.write_gatt_char(CASA_AUTH_CHAR_UUID, keyExchResponse),
+                    timeout=self._gattOpTimeout,
+                )
+            except TimeoutError as err:
+                self._exchStep = 0
+                self._connectionState = ConnectionState.ERROR
+                raise BluetoothError("Timed out writing key exchange response.") from err
+            except BleakError as err:
+                self._exchStep = 0
+                self._connectionState = ConnectionState.ERROR
+                raise BluetoothError(err.args) from err
         finally:
             self._activityLock.release()
 
         # Wait for success response from _exchNotifyCallback
-        await self._notifySignal.wait()
+        try:
+            await asyncio.wait_for(
+                self._notifySignal.wait(), timeout=self._handshakeTimeout
+            )
+        except TimeoutError as err:
+            self._exchStep = 0
+            self._connectionState = ConnectionState.ERROR
+            raise ProtocolError("Timed out waiting for key exchange acknowledgement.") from err
+
         await self._activityLock.acquire()
         try:
             self._notifySignal.clear()
-            if self._connectionState == ConnectionState.ERROR:  # type: ignore[comparison-overlap]
+            self._exchStep = 0
+            if self._connectionState != ConnectionState.CONNECTED:
                 raise ProtocolError("Failed to negotiate key!")
             else:
                 self._logger.info("Key exchange sucessful")
@@ -801,6 +1054,17 @@ class CasambiClient:
             self._activityLock.release()
 
     def _queueCallback(self, handle: BleakGATTCharacteristic, data: bytes) -> None:
+        if self._callbackQueue.full():
+            try:
+                self._callbackQueue.get_nowait()
+                self._callbackQueue.task_done()
+            except asyncio.QueueEmpty:
+                pass
+            if self._logLimiter.allow("callback_queue_overflow", burst=3, window_s=60.0):
+                self._logger.warning(
+                    "BLE callback queue full (%d); dropped oldest notification.",
+                    self._callbackQueue.maxsize,
+                )
         self._callbackQueue.put_nowait((handle, data))
 
     async def _processCallbacks(self) -> None:
@@ -827,6 +1091,13 @@ class CasambiClient:
                         "[CASAMBI_CALLBACK_ERROR] unhandled exception in callback multiplexer",
                         exc_info=True,
                     )
+                    if self._connectionState in (
+                        ConnectionState.CONNECTED,
+                        ConnectionState.KEY_EXCHANGED,
+                    ):
+                        # Never leave handshake waiters deadlocked after a callback fault.
+                        self._connectionState = ConnectionState.ERROR
+                        self._notifySignal.set()
                 finally:
                     self._callbackQueue.task_done()
                     self._activityLock.release()
@@ -854,49 +1125,74 @@ class CasambiClient:
             )
 
     def _exchNofityCallback(self, handle: BleakGATTCharacteristic, data: bytes) -> None:
-        if data[0] == 0x2:
-            # Parse device pubkey
-            x, y = struct.unpack_from("<32s32s", data, 1)
-            x = int.from_bytes(x, byteorder="little")
-            y = int.from_bytes(y, byteorder="little")
-            self._logger.debug(f"Got public key {x}, {y}")
-
-            self._devicePubKey = ec.EllipticCurvePublicNumbers(
-                x, y, ec.SECP256R1()
-            ).public_key()
-
-            # Generate key pair for client
-            self._privKey = ec.generate_private_key(ec.SECP256R1())
-            self._pubKey = self._privKey.public_key()
-
-            # Generate shared secret
-            secret = bytearray(self._privKey.exchange(ec.ECDH(), self._devicePubKey))
-            secret.reverse()
-            hashAlgo = sha256()
-            hashAlgo.update(secret)
-            digestedSecret = hashAlgo.digest()
-
-            # Compute transport key
-            self._transportKey = bytearray()
-            for i in range(16):
-                self._transportKey.append(digestedSecret[i] ^ digestedSecret[16 + i])
-
-            # Inform exchangeKey that packet has been parsed
-            self._notifySignal.set()
-
-        elif data[0] == 0x3:
-            if len(data) == 1:
-                # Key exchange is acknowledged by device
-                self._notifySignal.set()
-            else:
-                self._logger.error(
-                    f"Unexpected package length for key exchange response: {b2a(data)}"
-                )
+        try:
+            if not data:
+                self._logger.error("Empty packet during key exchange.")
                 self._connectionState = ConnectionState.ERROR
-                self._notifySignal.set()
-        else:
-            self._logger.error(f"Unexcpedted package type in {b2a(data)}.")
+                return
+
+            if data[0] == 0x2:
+                if self._exchStep == 2:
+                    self._logger.error(
+                        "Unexpected key exchange initiation while awaiting ack: %s",
+                        b2a(data),
+                    )
+                    self._connectionState = ConnectionState.ERROR
+                    return
+                if len(data) < 65:
+                    self._logger.error(
+                        "Key exchange initiation packet too short (%d bytes): %s",
+                        len(data),
+                        b2a(data),
+                    )
+                    self._connectionState = ConnectionState.ERROR
+                    return
+                # Parse device pubkey
+                x, y = struct.unpack_from("<32s32s", data, 1)
+                x = int.from_bytes(x, byteorder="little")
+                y = int.from_bytes(y, byteorder="little")
+                self._logger.debug(f"Got public key {x}, {y}")
+
+                self._devicePubKey = ec.EllipticCurvePublicNumbers(
+                    x, y, ec.SECP256R1()
+                ).public_key()
+
+                # Generate key pair for client
+                self._privKey = ec.generate_private_key(ec.SECP256R1())
+                self._pubKey = self._privKey.public_key()
+
+                # Generate shared secret
+                secret = bytearray(self._privKey.exchange(ec.ECDH(), self._devicePubKey))
+                secret.reverse()
+                hashAlgo = sha256()
+                hashAlgo.update(secret)
+                digestedSecret = hashAlgo.digest()
+
+                # Compute transport key
+                self._transportKey = bytearray()
+                for i in range(16):
+                    self._transportKey.append(digestedSecret[i] ^ digestedSecret[16 + i])
+
+            elif data[0] == 0x3:
+                if self._exchStep == 1:
+                    self._logger.error(
+                        "Received key exchange ack before device public key: %s",
+                        b2a(data),
+                    )
+                    self._connectionState = ConnectionState.ERROR
+                    return
+                if len(data) != 1:
+                    self._logger.error(
+                        f"Unexpected package length for key exchange response: {b2a(data)}"
+                    )
+                    self._connectionState = ConnectionState.ERROR
+            else:
+                self._logger.error(f"Unexcpedted package type in {b2a(data)}.")
+                self._connectionState = ConnectionState.ERROR
+        except Exception:
+            self._logger.error("Failed to process key exchange packet.", exc_info=True)
             self._connectionState = ConnectionState.ERROR
+        finally:
             self._notifySignal.set()
 
     async def authenticate(self) -> None:
@@ -927,17 +1223,24 @@ class CasambiClient:
             authPacket += b"\x04"
             authPacket += key.id.to_bytes(1, "little")
             authPacket += authDig
+            self._notifySignal.clear()
             await self._writeEncPacket(authPacket, 1, CASA_AUTH_CHAR_UUID)
         finally:
             self._activityLock.release()
 
         # Wait for auth response
-        await self._notifySignal.wait()
+        try:
+            await asyncio.wait_for(
+                self._notifySignal.wait(), timeout=self._handshakeTimeout
+            )
+        except TimeoutError as err:
+            self._connectionState = ConnectionState.ERROR
+            raise ProtocolError("Timed out waiting for authentication response.") from err
 
         await self._activityLock.acquire()
         try:
             self._notifySignal.clear()
-            if self._connectionState == ConnectionState.ERROR:
+            if self._connectionState != ConnectionState.KEY_EXCHANGED:
                 raise ProtocolError("Failed to verify authentication response.")
             else:
                 self._connectionState = ConnectionState.AUTHENTICATED
@@ -952,27 +1255,40 @@ class CasambiClient:
         self._inPacketCount += 1
 
         try:
+            if len(data) < 20:
+                raise InvalidSignature("Auth response packet too short.")
             self._encryptor.decryptAndVerify(data, data[:4] + self._nonce[4:])
-        except InvalidSignature:
+        except (InvalidSignature, ValueError):
             self._logger.fatal("Invalid signature for auth response!")
             self._connectionState = ConnectionState.ERROR
             return
+        finally:
+            # Always wake authenticate() so an invalid/corrupt response cannot deadlock.
+            self._notifySignal.set()
 
         # TODO: Verify Digest 2 (to compare with response from device); SHA256(key.key||self pubKey point||self._transportKey)
-
-        self._notifySignal.set()
 
     async def _writeEncPacket(
         self, packet: bytes, id: int, char: str | BleakGATTCharacteristic
     ) -> None:
         encPacket = self._encryptor.encryptThenMac(packet, self._getNonce(id))
+        was_authenticated = self._connectionState == ConnectionState.AUTHENTICATED
         try:
-            await self._gattClient.write_gatt_char(char, encPacket)
-        except BleakError as e:
-            if e.args[0] == "Not connected":
-                self._connectionState = ConnectionState.NONE
-            else:
-                raise e
+            await asyncio.wait_for(
+                self._gattClient.write_gatt_char(char, encPacket),
+                timeout=self._gattOpTimeout,
+            )
+        except (BleakError, TimeoutError, EOFError, ConnectionError) as e:
+            if self._is_ble_disconnect_error(e):
+                await self._handle_transport_loss(f"write_gatt_char failed: {type(e).__name__}: {e}")
+                if was_authenticated:
+                    raise ConnectionStateError(
+                        ConnectionState.AUTHENTICATED,
+                        ConnectionState.NONE,
+                        f"BLE write failed: {e}",
+                    ) from e
+                raise BluetoothError(f"BLE write failed during handshake: {e}") from e
+            raise
 
     def _getNonce(self, id: int | bytes) -> bytes:
         if isinstance(id, int):
@@ -986,10 +1302,19 @@ class CasambiClient:
             await self._sendClassic(packet)
             return
 
-        self._checkState(ConnectionState.AUTHENTICATED)
-
         await self._activityLock.acquire()
         try:
+            self._checkState(ConnectionState.AUTHENTICATED)
+            if self._gattClient is not None and not getattr(
+                self._gattClient, "is_connected", True
+            ):
+                await self._handle_transport_loss("GATT client disconnected before send")
+                raise ConnectionStateError(
+                    ConnectionState.AUTHENTICATED,
+                    ConnectionState.NONE,
+                    "BLE client is not connected.",
+                )
+
             self._logger.debug(
                 f"Sending packet {b2a(packet)} with counter {self._outPacketCount}"
             )
@@ -1120,9 +1445,34 @@ class CasambiClient:
         key_preference: Literal["auto", "visitor", "manager"] = "auto",
         response: bool | None = None,
     ) -> None:
+        async with self._activityLock:
+            await self._sendClassicLocked(
+                command_bytes,
+                target_uuid=target_uuid,
+                key_preference=key_preference,
+                response=response,
+            )
+
+    async def _sendClassicLocked(
+        self,
+        command_bytes: bytes,
+        *,
+        target_uuid: str | None = None,
+        key_preference: Literal["auto", "visitor", "manager"] = "auto",
+        response: bool | None = None,
+    ) -> None:
         self._checkState(ConnectionState.AUTHENTICATED)
         if self._protocolMode != ProtocolMode.CLASSIC:
             raise ProtocolError("Classic send called while not in Classic protocol mode.")
+        if self._gattClient is not None and not getattr(
+            self._gattClient, "is_connected", True
+        ):
+            await self._handle_transport_loss("GATT client disconnected before Classic send")
+            raise ConnectionStateError(
+                ConnectionState.AUTHENTICATED,
+                ConnectionState.NONE,
+                "BLE client is not connected.",
+            )
         tx_uuid = target_uuid or self._classicTxCharUuid or self._dataCharUuid
         if not tx_uuid:
             raise ProtocolError("Classic TX characteristic UUID not set.")
@@ -1278,8 +1628,23 @@ class CasambiClient:
         use_response = response if response is not None else True
         tx_result = "pending"
         try:
-            await self._gattClient.write_gatt_char(tx_uuid, bytes(pkt), response=use_response)
+            await asyncio.wait_for(
+                self._gattClient.write_gatt_char(tx_uuid, bytes(pkt), response=use_response),
+                timeout=self._gattOpTimeout,
+            )
             tx_result = "ok"
+        except (BleakError, TimeoutError, EOFError, ConnectionError) as e:
+            tx_result = f"error: {type(e).__name__}: {e}"
+            if self._is_ble_disconnect_error(e):
+                await self._handle_transport_loss(
+                    f"Classic write_gatt_char failed: {type(e).__name__}: {e}"
+                )
+                raise ConnectionStateError(
+                    ConnectionState.AUTHENTICATED,
+                    ConnectionState.NONE,
+                    f"Classic BLE write failed: {e}",
+                ) from e
+            raise
         except Exception as e:
             tx_result = f"error: {type(e).__name__}: {e}"
             raise
@@ -1549,12 +1914,15 @@ class CasambiClient:
 
         # Extract the device-provided 4-byte little-endian counter from the
         # encrypted header. This is the true per-session packet sequence.
-        try:
-            device_sequence = int.from_bytes(data[:4], byteorder="little", signed=False)
-        except Exception:
-            device_sequence = None
+        device_sequence = (
+            int.from_bytes(data[:4], byteorder="little", signed=False)
+            if len(data) >= 4
+            else None
+        )
 
         try:
+            if len(data) < 20:
+                raise InvalidSignature("Encrypted packet too short.")
             decrypted_data = self._encryptor.decryptAndVerify(
                 data, data[:4] + self._nonce[4:]
             )
@@ -1585,6 +1953,9 @@ class CasambiClient:
                     "packet_type": decrypted_data[0] if decrypted_data else None,
                 }
             )
+        if not decrypted_data:
+            self._logger.warning("Ignoring empty decrypted EVO packet.")
+            return
         packetType = decrypted_data[0]
         if self._logger.isEnabledFor(logging.DEBUG):
             self._logger.debug(
@@ -1660,7 +2031,8 @@ class CasambiClient:
                 b2a(raw[: min(len(raw), 64)]) + (b"..." if len(raw) > 64 else b""),
             )
 
-        if self._classicConnHash8 is None:
+        conn_hash8 = self._classicConnHash8
+        if conn_hash8 is None:
             if self._logLimiter.allow("classic_rx_no_hash", burst=5, window_s=60.0):
                 self._logger.debug("[CASAMBI_CLASSIC_RX] missing_connection_hash len=%d", len(raw))
             return
@@ -1762,7 +2134,7 @@ class CasambiClient:
                 verified = None
             else:
                 try:
-                    expected = classic_cmac_prefix(key, self._classicConnHash8, cmac_input, sig_len)
+                    expected = classic_cmac_prefix(key, conn_hash8, cmac_input, sig_len)
                 except Exception:
                     verified = False
                 else:
@@ -1800,7 +2172,7 @@ class CasambiClient:
                     if key is None:
                         continue
                     try:
-                        expected = classic_cmac_prefix(key, self._classicConnHash8, payload, sig_len)
+                        expected = classic_cmac_prefix(key, conn_hash8, payload, sig_len)
                     except Exception:
                         continue
                     if expected == sig:
@@ -2295,10 +2667,14 @@ class CasambiClient:
                 else:
                     extra_byte = 0xFF
 
+                if pos + state_len > len(data):
+                    raise IndexError("Truncated unit state payload.")
                 state = data[pos : pos + state_len]
                 pos += state_len
 
                 padding_len = (flags >> 6) & 0x03
+                if pos + padding_len > len(data):
+                    raise IndexError("Truncated unit state padding.")
                 padding = data[pos : pos + padding_len] if padding_len else b""
                 pos += padding_len
 
@@ -2354,7 +2730,13 @@ class CasambiClient:
         """
 
         if self._invocationCallback is not None:
-            self._invocationCallback(data, packet_seq, self._inPacketCount)
+            try:
+                self._invocationCallback(data, packet_seq, self._inPacketCount)
+            except Exception:
+                self._logger.error(
+                    "Exception occurred in invocationCallback; continuing switch decode.",
+                    exc_info=True,
+                )
 
         if self._logger.isEnabledFor(logging.DEBUG):
             data_hex = b2a(data)
@@ -2534,9 +2916,25 @@ class CasambiClient:
     async def disconnect(self) -> None:
         self._logger.info("Disconnecting...")
 
+        # Transition state BEFORE disconnecting BleakClient so intentional
+        # disconnects never trigger spurious _disconnectedCallback reconnects.
+        self._connectionState = ConnectionState.NONE
+        self._exchStep = 0
+        self._notifySignal.set()
+
         if self._classicNoRxTask is not None:
             self._classicNoRxTask.cancel()
-            self._classicNoRxTask = None
+            try:
+                await self._classicNoRxTask
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                self._logger.debug(
+                    "Classic no-RX watchdog finished with exception during disconnect.",
+                    exc_info=True,
+                )
+            finally:
+                self._classicNoRxTask = None
 
         if self._callbackTask is not None:
             # Cancel and await the background callback task to avoid
@@ -2551,11 +2949,9 @@ class CasambiClient:
             finally:
                 self._callbackTask = None
 
-        if self._gattClient is not None and self._gattClient.is_connected:
-            try:
-                await self._gattClient.disconnect()
-            except Exception:
-                self._logger.error("Failed to disconnect BleakClient.", exc_info=True)
+        gatt_client = self._gattClient
+        self._gattClient = None  # type: ignore[assignment]
+        await self._disconnect_gatt_bounded(gatt_client)
 
         self._connectionState = ConnectionState.NONE
         self._logger.info("Disconnected.")

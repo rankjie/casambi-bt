@@ -3,6 +3,7 @@ import logging
 import os
 import pathlib
 import shutil
+import tempfile
 from types import TracebackType
 from typing import Final
 
@@ -20,6 +21,36 @@ _cacheLock = asyncio.Lock()
 
 def _blocking_delete(path: Path) -> None:
     shutil.rmtree(pathlib.Path(path))
+
+
+def _blocking_atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+async def atomic_write_bytes(path: Path | pathlib.Path, data: bytes) -> None:
+    """Atomically write bytes to ``path`` via sibling temp file + fsync + os.replace."""
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, _blocking_atomic_write_bytes, pathlib.Path(path), data)
+
+
+async def atomic_write_text(
+    path: Path | pathlib.Path, text: str, encoding: str = "utf-8"
+) -> None:
+    """Atomically write UTF-8 text to ``path``."""
+    await atomic_write_bytes(path, text.encode(encoding))
 
 
 class Cache:
@@ -47,9 +78,9 @@ class Cache:
             cacheVer = None
             if await self._cacheVersionFile.exists():
                 try:
-                    cacheVer = int(await self._cacheVersionFile.read_text())
+                    cacheVer = int((await self._cacheVersionFile.read_text()).strip())
                     _LOGGER.debug("Read cache version %i.", cacheVer)
-                except ValueError:
+                except (ValueError, OSError):
                     cacheVer = -1
                     _LOGGER.error("Failed to parse cache version.", exc_info=True)
             if cacheVer is None:
@@ -63,29 +94,29 @@ class Cache:
                 loop = asyncio.get_running_loop()
                 await loop.run_in_executor(None, _blocking_delete, self._cachePath)
 
-        # This is not a redunant condition. We may have deleted the cache.
+        # This is not a redundant condition. We may have deleted the cache.
         if not await self._cachePath.exists():
             _LOGGER.info("Creating new cache.")
-            await self._cachePath.mkdir(mode=0o700, parents=True)
-            await self._cacheVersionFile.write_text(str(CACHE_VERSION))
+            await self._cachePath.mkdir(mode=0o700, parents=True, exist_ok=True)
+            await atomic_write_text(self._cacheVersionFile, str(CACHE_VERSION))
 
     async def __aenter__(self) -> Path:
         await _cacheLock.acquire()
 
-        if self._uuid is None:
-            raise ValueError("UUID not set.")
-
         try:
+            if self._uuid is None:
+                raise ValueError("UUID not set.")
+
             await self._ensureCacheValid()
 
             cacheDir = Path(self._cachePath / self._uuid)
             if not await cacheDir.exists():
                 _LOGGER.debug("Creating cache entry for id %s", self._uuid)
-                await cacheDir.mkdir()
+                await cacheDir.mkdir(exist_ok=True)
 
             _LOGGER.debug("Returning cache path %s for id %s.", cacheDir, self._uuid)
             return cacheDir
-        except Exception:
+        except BaseException:
             _cacheLock.release()
             raise
 

@@ -259,7 +259,7 @@ class UnitState:
 
     @temperature.deleter
     def temperature(self) -> None:
-        self.temperature = None
+        self._temperature = None
 
     @property
     def colorsource(self) -> ColorSource | None:
@@ -303,7 +303,7 @@ class UnitState:
 
     @slider.deleter
     def slider(self) -> None:
-        self.slider = None
+        self._slider = None
 
     @property
     def onoff(self) -> bool | None:
@@ -473,6 +473,7 @@ class Unit:
                 and state.temperature is not None
                 and c.min
                 and c.max
+                and c.max > c.min
             ):
                 clampedTemp = min(c.max, max(c.min, state.temperature))
                 tempMask = 2**c.length - 1
@@ -499,12 +500,17 @@ class Unit:
 
         # Pack state into bytes
         res = bytearray(self.unitType.stateLength)
-        for off, len, val in values:
+        for off, length, val in values:
+            if off < 0 or length <= 0:
+                continue
             val <<= off % 8
-            byteLen = (len + off % 8 - 1) // 8 + 1
+            byteLen = (length + off % 8 - 1) // 8 + 1
             valBytes = val.to_bytes(byteLen, byteorder="little", signed=False)
             for i in range(byteLen):
-                res[off // 8] |= valBytes[i]
+                byte_idx = off // 8
+                if byte_idx >= len(res):
+                    break
+                res[byte_idx] |= valBytes[i]
                 off += 8 - off % 8
 
         _LOGGER.debug(f"Packing {values.__repr__()} as {res}")
@@ -550,6 +556,8 @@ class Unit:
 
         # TODO: Support for resolutions >8 byte?
         for c in self.unitType.controls:
+            if c.offset < 0 or c.length <= 0 or c.offset // 8 >= len(merged_bytes):
+                continue
             # Extract all relevant bytes from the state
             byteLen = (c.length + c.offset % 8 - 1) // 8 + 1
             cBytes = merged_bytes[c.offset // 8 : c.offset // 8 + byteLen]
@@ -587,6 +595,8 @@ class Unit:
                     hueMask = 2**hueLen - 1
                     satLen = c.length - hueLen
                     satMask = 2**satLen - 1
+                    if hueMask <= 0 or satMask <= 0:
+                        continue
 
                     h = (cInt >> satLen) / hueMask
                     s = (cInt & satMask) / satMask
@@ -595,18 +605,29 @@ class Unit:
             elif c.type == UnitControlType.WHITE:
                 self._state.white = self._scale_bits_to_u8(cInt, c.length)
             elif c.type == UnitControlType.TEMPERATURE:
-                if not c.max or not c.min:
+                if not c.max or not c.min or c.max <= c.min:
                     _LOGGER.warning("Can't set temperature when min or max unknown.")
                     continue
                 tempRange = c.max - c.min
                 tempMask = 2**c.length - 1
+                if tempMask <= 0:
+                    continue
                 # TODO: We should probalby try to make this number a bit more round
                 self._state.temperature = int(((cInt / tempMask) * tempRange) + c.min)
             elif c.type == UnitControlType.COLORSOURCE:
-                self._state.colorsource = ColorSource(cInt)
+                try:
+                    self._state.colorsource = ColorSource(cInt)
+                except ValueError:
+                    _LOGGER.warning(
+                        "Unsupported colorsource value %s for unit type %s.",
+                        cInt,
+                        self.unitType.id,
+                    )
             elif c.type == UnitControlType.XY:
                 coordLen = c.length // 2
                 xyMask = 2**coordLen - 1
+                if xyMask <= 0:
+                    continue
                 y = cInt & xyMask
                 x = (cInt >> coordLen) & xyMask
                 self._state.xy = (x / xyMask, y / xyMask)

@@ -7,12 +7,12 @@ from pathlib import Path
 from typing import Any, cast
 
 from bleak.backends.device import BLEDevice
-from httpx import AsyncClient, RequestError
+from httpx import AsyncClient, RequestError, Timeout
 
 from ._backup import createBackup, restoreBackup
 from ._cache import Cache
 from ._client import CasambiClient, ConnectionState, IncommingPacketType, ProtocolMode
-from ._network import Network
+from ._network import SESSION_CACHE_FILE, Network
 from ._network_events import NetworkEventDecoder
 from ._operation import OpCode, OperationsContext
 from ._unit import Group, Scene, Unit, UnitControlType, UnitState
@@ -45,6 +45,7 @@ class Casambi:
         self._opContext = OperationsContext()
         self._ownHttpClient = httpClient is None
         self._httpClient = httpClient
+        self._connectLock = asyncio.Lock()
 
         self._cache = Cache(cachePath)
 
@@ -63,6 +64,7 @@ class Casambi:
 
     @property
     def networkId(self) -> str:
+        self._checkNetwork()
         return self._casaNetwork._id  # type: ignore
 
     @property
@@ -98,10 +100,14 @@ class Casambi:
     @property
     def connected(self) -> bool:
         """Check whether there is an active connection to the network."""
-        return (
-            self._casaClient is not None
-            and self._casaClient._connectionState == ConnectionState.AUTHENTICATED
-        )
+        client = self._casaClient
+        if client is None:
+            return False
+        if client._connectionState != ConnectionState.AUTHENTICATED:
+            return False
+        if isinstance(client, CasambiClient):
+            return client.is_link_alive
+        return True  # type: ignore[unreachable]
 
     @property
     def rawNetworkData(self) -> dict | None:
@@ -167,28 +173,34 @@ class Casambi:
         self._logger.info(f"Trying to connect to casambi network {addr}...")
 
         if not self._httpClient:
-            self._httpClient = AsyncClient()
+            self._httpClient = AsyncClient(timeout=Timeout(15.0, connect=10.0))
 
-        # Retrieve network information
+        # Retrieve network information into a local Network first so a failed
+        # connect never destroys a previously loaded network snapshot.
         uuid = (networkAddress if networkAddress is not None else addr).replace(
             ":", ""
         ).lower()
         await self._cache.setUuid(uuid)
-        self._casaNetwork = Network(uuid, self._httpClient, self._cache)
-        await self._casaNetwork.load()
-        if preferCache and not forceOffline and await self._casaNetwork.hasCache():
+        network = Network(uuid, self._httpClient, self._cache)
+        await network.load()
+        if preferCache and not forceOffline and await network.hasCache():
             self._logger.info("Using the cached network configuration.")
             forceOffline = True
         try:
-            await self._casaNetwork.logIn(password, forceOffline)
+            await network.logIn(password, forceOffline)
         except (CloudUnavailableError, RequestError) as err:
             self._logger.warning(
                 "Casambi cloud can't be used (%s). Trying to continue offline.", err
             )
             forceOffline = True
 
-        await self._casaNetwork.update(forceOffline)
+        await network.update(forceOffline)
 
+        # Release any previous BLE client before opening a new one.
+        if self._casaClient is not None:
+            await self.disconnectClient()
+
+        self._casaNetwork = network
         self._casaClient = CasambiClient(
             addr_or_device,
             self._dataCallback,
@@ -261,9 +273,14 @@ class Casambi:
                 # In EVO the key exchange/auth handshake implicitly signals the
                 # device; Classic has no such handshake so we send a time-sync.
                 await self._casaClient.classicSendInit()
-        except ProtocolError as e:
-            await self._casaClient.disconnect()
-            raise e
+        except BaseException:
+            try:
+                await asyncio.shield(self._casaClient.disconnect())
+            except Exception:
+                self._logger.debug(
+                    "Failed to clean up client after handshake error.", exc_info=True
+                )
+            raise
         info = self.connectionInfo
         if info is not None:
             self._receiveDiagnosticCallback({"stage": "connection", **info})
@@ -325,7 +342,7 @@ class Casambi:
                 else:
                     raise TypeError(f"Unkown target type {type(target)}")
 
-            await self._casaClient.send(cmd)
+            await self._sendClientPacket(cmd)
             return
 
         await self._send(target, payload, OpCode.SetLevel)
@@ -358,7 +375,7 @@ class Casambi:
             else:
                 raise TypeError(f"Unkown target type {type(target)}")
 
-            await self._casaClient.send(cmd)
+            await self._sendClientPacket(cmd)
             return
 
         await self._send(target, payload, OpCode.SetVertical)
@@ -409,7 +426,7 @@ class Casambi:
             else:
                 raise TypeError(f"Unkown target type {type(target)}")
 
-            await self._casaClient.send(cmd)
+            await self._sendClientPacket(cmd)
             return
 
         await self._send(target, payload, OpCode.SetWhite)
@@ -446,7 +463,7 @@ class Casambi:
             else:
                 raise TypeError(f"Unkown target type {type(target)}")
 
-            await self._casaClient.send(cmd)
+            await self._sendClientPacket(cmd)
             return
 
         # Evolution uses HS payload (hue 10-bit + sat 8-bit) for SetColor.
@@ -490,7 +507,7 @@ class Casambi:
             else:
                 raise TypeError(f"Unkown target type {type(target)}")
 
-            await self._casaClient.send(cmd)
+            await self._sendClientPacket(cmd)
             return
 
         await self._send(target, payload, OpCode.SetTemperature)
@@ -555,7 +572,7 @@ class Casambi:
             else:
                 raise TypeError(f"Unkown target type {type(target)}")
 
-            await self._casaClient.send(cmd)
+            await self._sendClientPacket(cmd)
             return
 
         # Use -1 to indicate special packet format
@@ -589,7 +606,7 @@ class Casambi:
                 payload,
                 target_id=target.sceneId,
             )
-            await self._casaClient.send(cmd)
+            await self._sendClientPacket(cmd)
             return
 
         # EVO/INVOCATION: use SetLevel with a scene target selector.
@@ -627,14 +644,23 @@ class Casambi:
         )
 
         opPkt = self._opContext.prepareOperation(opcode, targetCode, state)
+        await self._sendClientPacket(opPkt)
 
+    async def _sendClientPacket(self, pkt: bytes) -> None:
+        if self._casaClient is None:
+            raise ConnectionStateError(
+                ConnectionState.AUTHENTICATED,
+                ConnectionState.NONE,
+            )
         try:
-            await self._casaClient.send(opPkt)
+            await self._casaClient.send(pkt)
         except ConnectionStateError as exc:
             if exc.got == ConnectionState.NONE:
-                self._logger.info("Trying to reconnect broken connection once.")
-                await self._connectClient()
-                await self._casaClient.send(opPkt)
+                async with self._connectLock:
+                    if not self.connected:
+                        self._logger.info("Trying to reconnect broken connection once.")
+                        await self._connectClient()
+                await self._casaClient.send(pkt)
             else:
                 raise exc
 
@@ -648,7 +674,8 @@ class Casambi:
             )
 
             found = False
-            for u in self._casaNetwork.units:  # type: ignore[union-attr]
+            units = self._casaNetwork.units if self._casaNetwork is not None else []
+            for u in units:
                 if u.deviceId == data["id"]:
                     found = True
                     # Classic unit state records may be partial; Unit.setStateFromBytes()
@@ -658,12 +685,19 @@ class Casambi:
                     u._online = data["online"]
 
                     if self._networkEventCallbacks:
-                        self._emitNetworkEvents(
-                            self._networkEventDecoder.decode(u, data["state"])
-                        )
+                        try:
+                            events = self._networkEventDecoder.decode(u, data["state"])
+                        except Exception:
+                            self._logger.error(
+                                "Exception decoding network events for unit %s; continuing live state dispatch.",
+                                u.deviceId,
+                                exc_info=True,
+                            )
+                        else:
+                            self._emitNetworkEvents(events)
 
                     # Notify listeners
-                    for h in self._unitChangedCallbacks:
+                    for h in tuple(self._unitChangedCallbacks):
                         try:
                             h(u)
                         except Exception:
@@ -683,7 +717,7 @@ class Casambi:
             )
 
             # Notify listeners
-            for switch_handler in self._switchEventCallbacks:
+            for switch_handler in tuple(self._switchEventCallbacks):
                 try:
                     switch_handler(data)
                 except Exception:
@@ -710,10 +744,15 @@ class Casambi:
         self, data: bytes, packet_seq: int | None, arrival_sequence: int
     ) -> None:
         if self._networkEventCallbacks:
+            names = (
+                {unit.deviceId: unit.name for unit in self._casaNetwork.units}
+                if self._casaNetwork is not None and self._casaNetwork._networkRevision
+                else {}
+            )
             self._emitNetworkEvents(
                 self._networkEventDecoder.decode_invocations(
                     data,
-                    names={unit.deviceId: unit.name for unit in self.units},
+                    names=names,
                     packet_sequence=packet_seq,
                     arrival_sequence=arrival_sequence,
                 )
@@ -840,20 +879,33 @@ class Casambi:
         await tempCache.setUuid(uuid)
         await tempCache.invalidateCache()
 
+    async def clearSession(self, uuid: str) -> None:
+        """Drop only the cached cloud session so the next online login verifies credentials.
+
+        Preserves the cached network configuration, keys and unit types so a
+        failed validation never destroys working offline data.
+        """
+        normalized = uuid.replace(":", "").lower()
+        tempCache = Cache(self._cache._cachePath)
+        await tempCache.setUuid(normalized)
+        async with tempCache as cachePath:
+            await (cachePath / SESSION_CACHE_FILE).unlink(missing_ok=True)
+
     def _disconnectCallback(self) -> None:
         # Mark all units as offline on disconnect.
-        for u in self.units:
-            u._online = False
-            for h in self._unitChangedCallbacks:
-                try:
-                    h(u)
-                except Exception:
-                    self._logger.error(
-                        f"Exception occurred in unitChangedHandler {h}.",
-                        exc_info=True,
-                    )
+        if self._casaNetwork is not None and self._casaNetwork._networkRevision:
+            for u in self._casaNetwork.units:
+                u._online = False
+                for h in tuple(self._unitChangedCallbacks):
+                    try:
+                        h(u)
+                    except Exception:
+                        self._logger.error(
+                            f"Exception occurred in unitChangedHandler {h}.",
+                            exc_info=True,
+                        )
 
-        for d in self._disconnectCallbacks:
+        for d in tuple(self._disconnectCallbacks):
             try:
                 d()
             except Exception:
@@ -1126,13 +1178,19 @@ class Casambi:
 
         return switch_config
 
-    async def disconnect(self) -> None:
-        """Disconnect from the network."""
-        if self._casaClient:
+    async def disconnectClient(self) -> None:
+        """Disconnect only the Bluetooth client, keeping loaded network metadata intact."""
+        client = self._casaClient
+        self._casaClient = None
+        if client is not None:
             try:
-                await asyncio.shield(self._casaClient.disconnect())
+                await asyncio.shield(client.disconnect())
             except Exception:
                 self._logger.error("Failed to disconnect from client.", exc_info=True)
+
+    async def disconnect(self) -> None:
+        """Disconnect from the network."""
+        await self.disconnectClient()
         if self._casaNetwork:
             try:
                 await asyncio.shield(self._casaNetwork.disconnect())
@@ -1140,7 +1198,9 @@ class Casambi:
                 self._logger.error("Failed to disconnect from network.", exc_info=True)
             self._casaNetwork = None
         if self._ownHttpClient and self._httpClient is not None:
+            http_client = self._httpClient
+            self._httpClient = None
             try:
-                await asyncio.shield(self._httpClient.aclose())
+                await asyncio.shield(http_client.aclose())
             except Exception:
                 self._logger.error("Failed to close http client.", exc_info=True)

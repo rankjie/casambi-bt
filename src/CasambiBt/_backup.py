@@ -14,8 +14,9 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 
-from ._cache import Cache
+from ._cache import Cache, atomic_write_text
 from ._constants import normalizeAddress
+from ._keystore import KEY_CACHE_FILE
 from .errors import OfflineBackupError
 
 if TYPE_CHECKING:
@@ -105,9 +106,10 @@ async def restoreBackup(cache: Cache, backup: Mapping[str, Any]) -> str:
     restoreCache = Cache(cache._cachePath)  # noqa: SLF001
     await restoreCache.setUuid(uuid)
     async with restoreCache as cachePath:
-        await (cachePath / NETWORK_ID_FILE).write_text(networkId)
-        await (cachePath / f"{networkId}.json").write_text(json.dumps(configuration))
+        await atomic_write_text(cachePath / NETWORK_ID_FILE, networkId)
+        await atomic_write_text(cachePath / f"{networkId}.json", json.dumps(configuration))
         await (cachePath / SESSION_CACHE_FILE).unlink(missing_ok=True)
+        await (cachePath / KEY_CACHE_FILE).unlink(missing_ok=True)
 
     network = Network(uuid, None, restoreCache)  # type: ignore[arg-type]
     await network.load()

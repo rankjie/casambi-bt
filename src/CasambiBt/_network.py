@@ -3,13 +3,13 @@ import logging
 import pickle
 import random
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final, cast
 
 import httpx
 from httpx import AsyncClient, RequestError
 
-from ._cache import Cache
+from ._cache import Cache, atomic_write_bytes, atomic_write_text
 from ._constants import DEVICE_NAME
 from ._keystore import KeyStore
 from ._unit import Group, Scene, Unit, UnitControl, UnitControlType, UnitType
@@ -33,6 +33,17 @@ TYPE_CACHE_DURATION: Final = timedelta(days=28)
 AUTH_REJECTED_STATUSES: Final = frozenset({httpx.codes.UNAUTHORIZED})
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Normalize both legacy naive UTC datetimes (from existing pickles) and aware UTC datetimes."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
 @dataclass()
 class _NetworkSession:
     session: str
@@ -44,7 +55,7 @@ class _NetworkSession:
     role: int = 3  # TODO: Support other role types?
 
     def expired(self) -> bool:
-        return datetime.utcnow() > self.expires
+        return _utc_now() > _as_utc(self.expires)
 
 
 class Network:
@@ -129,36 +140,76 @@ class Network:
     async def _loadSession(self) -> None:
         self._logger.debug("Loading session...")
         async with self._cache as cachePath:
-            if await (cachePath / SESSION_CACHE_FILE).exists():
-                sessionData = await (cachePath / SESSION_CACHE_FILE).read_bytes()
-                self._session = pickle.loads(sessionData)
-                self._logger.info("Session loaded.")
+            sessionFile = cachePath / SESSION_CACHE_FILE
+            if await sessionFile.exists():
+                try:
+                    sessionData = await sessionFile.read_bytes()
+                    loaded = pickle.loads(sessionData)
+                    if loaded is not None and not isinstance(loaded, _NetworkSession):
+                        raise TypeError("Cached session has unexpected type.")
+                    self._session = loaded
+                    self._logger.info("Session loaded.")
+                except (
+                    pickle.UnpicklingError,
+                    EOFError,
+                    ValueError,
+                    AttributeError,
+                    TypeError,
+                    OSError,
+                ):
+                    self._logger.warning(
+                        "Cached session file is corrupt; discarding.", exc_info=True
+                    )
+                    self._session = None
+                    await sessionFile.unlink(missing_ok=True)
 
     async def _saveSesion(self) -> None:
         self._logger.debug("Saving session...")
         async with self._cache as cachePath:
             sessionData = pickle.dumps(self._session)
-            await (cachePath / SESSION_CACHE_FILE).write_bytes(sessionData)
+            await atomic_write_bytes(cachePath / SESSION_CACHE_FILE, sessionData)
 
     async def _loadTypeCache(self) -> None:
         self._logger.debug("Loading unit type cache...")
         async with self._cache as cachePath:
-            if await (cachePath / TYPES_CACHE_FILE).exists():
-                typeData = await (cachePath / TYPES_CACHE_FILE).read_bytes()
-                self._unitTypes = pickle.loads(typeData)
-                self._logger.info("Unit type cache loaded.")
+            typeFile = cachePath / TYPES_CACHE_FILE
+            if await typeFile.exists():
+                try:
+                    typeData = await typeFile.read_bytes()
+                    loaded = pickle.loads(typeData)
+                    if not isinstance(loaded, dict):
+                        raise TypeError("Cached unit types payload has unexpected type.")
+                    self._unitTypes = loaded
+                    self._logger.info("Unit type cache loaded.")
+                except (
+                    pickle.UnpicklingError,
+                    EOFError,
+                    ValueError,
+                    AttributeError,
+                    TypeError,
+                    OSError,
+                ):
+                    self._logger.warning(
+                        "Cached unit types file is corrupt; discarding.", exc_info=True
+                    )
+                    self._unitTypes = {}
+                    await typeFile.unlink(missing_ok=True)
 
     async def _saveTypeCache(self) -> None:
         self._logger.debug("Saving type cache...")
         async with self._cache as cachePath:
             typeData = pickle.dumps(self._unitTypes)
-            await (cachePath / TYPES_CACHE_FILE).write_bytes(typeData)
+            await atomic_write_bytes(cachePath / TYPES_CACHE_FILE, typeData)
 
     async def _readCachedNetworkId(self) -> None:
         async with self._cache as cachePath:
             networkCacheFile = cachePath / NETWORK_ID_FILE
             if await networkCacheFile.exists():
-                self._id = (await networkCacheFile.read_text()).strip() or None
+                try:
+                    self._id = (await networkCacheFile.read_text()).strip() or None
+                except (OSError, UnicodeDecodeError):
+                    self._logger.warning("Cached network id is unreadable.", exc_info=True)
+                    self._id = None
 
     async def _readCachedNetwork(self) -> dict[str, Any] | None:
         """Return the cached network configuration or None if there is none."""
@@ -227,7 +278,7 @@ class Network:
         if self._id != new_id:
             self._logger.info(f"Network id changed from {self._id} to {new_id}.")
             async with self._cache as cachePath:
-                await (cachePath / NETWORK_ID_FILE).write_text(new_id)
+                await atomic_write_text(cachePath / NETWORK_ID_FILE, new_id)
             self._id = new_id
         self._logger.info(f"Got network id {self._id}.")
 
@@ -313,8 +364,8 @@ class Network:
 
         try:
             sessionJson = res.json()
-            sessionJson["expires"] = datetime.utcfromtimestamp(
-                sessionJson["expires"] / 1000
+            sessionJson["expires"] = datetime.fromtimestamp(
+                sessionJson["expires"] / 1000, UTC
             )
             self._session = _NetworkSession(**sessionJson)
         except (ValueError, KeyError, TypeError) as err:
@@ -369,11 +420,13 @@ class Network:
         except RequestError as err:
             raise CloudUnavailableError("Casambi cloud not reachable.") from err
 
-        if res.status_code == httpx.codes.GONE:
-            # Happens when the password changes. Only the session is invalid:
-            # keep the configuration and its keys so the network keeps working
-            # offline until the user logs in again.
-            self._logger.error("API reports that the session is gone.")
+        if res.status_code in (httpx.codes.GONE, httpx.codes.UNAUTHORIZED):
+            # Happens when the password changes or session is rejected. Only the
+            # session is invalid: keep the configuration and its keys so the
+            # network keeps working offline until the user logs in again.
+            self._logger.error(
+                "API reports that the session is invalid (%i).", res.status_code
+            )
             await self._dropSession()
             raise AuthenticationError(
                 "Session is no longer valid.", status_code=res.status_code
@@ -392,7 +445,7 @@ class Network:
             raise CloudUnavailableError("Malformed network response.") from err
 
         async with self._cache as cachePath:
-            await (cachePath / f"{self._id}.json").write_bytes(res.content)
+            await atomic_write_bytes(cachePath / f"{self._id}.json", res.content)
         return updateResult
 
     async def update(self, forceOffline: bool = False) -> None:
@@ -555,18 +608,19 @@ class Network:
 
         # Parse cells
         self.groups = []
-        cells = network["network"]["grid"]["cells"]
+        grid = network["network"].get("grid")
+        cells = grid.get("cells", []) if isinstance(grid, dict) else []
         for c in cells:
             # Only one type at top level is currently supported
-            if c["type"] != 2:
+            if c.get("type") != 2:
                 continue
 
             # Parse group members
             group_units = []
             # We assume no nested groups here
-            for subC in c["cells"]:
+            for subC in c.get("cells", []):
                 # Ignore everyting that isn't a unit
-                if subC["type"] != 1:
+                if subC.get("type") != 1:
                     continue
 
                 unitMatch = list(
@@ -584,7 +638,7 @@ class Network:
 
         # Parse scenes
         self.scenes = []
-        scenes = network["network"]["scenes"]
+        scenes = network["network"].get("scenes") or []
         for s in scenes:
             sObj = Scene(s["sceneID"], s["name"])
             self.scenes.append(sObj)
@@ -631,7 +685,7 @@ class Network:
             if (
                 cachedType is not None
                 and cachedType.eventProfile is not None
-                and cacheExpiry >= datetime.utcnow()
+                and _as_utc(cacheExpiry) >= _utc_now()
             ):
                 return cachedType
 
@@ -654,7 +708,7 @@ class Network:
 
         self._unitTypes[unitTypeObj.id] = (
             unitTypeObj,
-            datetime.utcnow() + TYPE_CACHE_DURATION,
+            _utc_now() + TYPE_CACHE_DURATION,
         )
         self._logger.info("Sucessfully fetched unit type.")
         return unitTypeObj
@@ -666,7 +720,7 @@ class Network:
     async def storeUnitTypes(self, types: list[UnitType]) -> None:
         """Store unit types in the cache, e.g. from an offline backup."""
         for t in types:
-            self._unitTypes[t.id] = (t, datetime.utcnow() + TYPE_CACHE_DURATION)
+            self._unitTypes[t.id] = (t, _utc_now() + TYPE_CACHE_DURATION)
         await self._saveTypeCache()
 
     async def disconnect(self) -> None:

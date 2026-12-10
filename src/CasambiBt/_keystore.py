@@ -4,7 +4,7 @@ import pickle
 from dataclasses import dataclass
 from typing import Final
 
-from ._cache import Cache
+from ._cache import Cache, atomic_write_bytes
 
 
 @dataclass()
@@ -29,18 +29,39 @@ class KeyStore:
     async def load(self) -> None:
         self._logger.info("Loading keys...")
         async with self._cache as cachePath:
-            if not await (cachePath / KEY_CACHE_FILE).exists():
+            keyFile = cachePath / KEY_CACHE_FILE
+            if not await keyFile.exists():
                 self._logger.debug("No cached keys.")
                 return
-            key_bytes = await (cachePath / KEY_CACHE_FILE).read_bytes()
-            self._keys = pickle.loads(key_bytes)
-            self._logger.debug(f"Loaded {len(self._keys)} keys.")
+            try:
+                key_bytes = await keyFile.read_bytes()
+                loaded = pickle.loads(key_bytes)
+                if not isinstance(loaded, list) or not all(
+                    isinstance(item, Key) for item in loaded
+                ):
+                    raise TypeError("Cached keys payload has unexpected type.")
+                self._keys = loaded
+                self._logger.debug(f"Loaded {len(self._keys)} keys.")
+            except (
+                pickle.UnpicklingError,
+                EOFError,
+                ValueError,
+                AttributeError,
+                TypeError,
+                OSError,
+            ):
+                self._logger.warning(
+                    "Cached keys file is corrupt; discarding and rebuilding from network config.",
+                    exc_info=True,
+                )
+                self._keys = []
+                await keyFile.unlink(missing_ok=True)
 
     async def _save(self) -> None:
         self._logger.info("Saving keys...")
         async with self._cache as cachePath:
             key_bytes = pickle.dumps(self._keys)
-            await (cachePath / KEY_CACHE_FILE).write_bytes(key_bytes)
+            await atomic_write_bytes(cachePath / KEY_CACHE_FILE, key_bytes)
             self._logger.debug(f"Saved {len(self._keys)} keys.")
 
     async def addKey(self, dict: dict) -> None:
@@ -49,10 +70,6 @@ class KeyStore:
         id = int(dict["id"])
         if id < 0:
             raise ValueError("id")
-
-        if any(filter(lambda k: k.id == id, self._keys)):  # type: ignore
-            self._logger.info(f"Key with id {id} already exists. Skipping...")
-            return
 
         if "type" not in dict:
             raise KeyError("type")
@@ -78,6 +95,16 @@ class KeyStore:
             raise ValueError("key")
 
         keyObj = Key(id, type, role, name, key)
+        for idx, existing in enumerate(self._keys):
+            if existing.id == id:
+                if existing == keyObj:
+                    self._logger.info(f"Key with id {id} already exists. Skipping...")
+                    return
+                self._keys[idx] = keyObj
+                self._logger.info(f"Updated key {name} (id={id}, role={role}) in store.")
+                await self._save()
+                return
+
         self._keys.append(keyObj)
         self._logger.info(f"Added key {name} with role {role} to store.")
         await self._save()
