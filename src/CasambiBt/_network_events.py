@@ -102,6 +102,178 @@ _OPCODE_NAMES: dict[int, str] = {
     153: "FunctionTestGpioControl",
 }
 
+# Wire target types verified from Evolution firmware v46.1 (0x15cd2) & Android 3.21.0 (yh1.e / rp.S).
+_TARGET_TYPE_NAMES: dict[int, str] = {
+    0x00: "all",
+    0x01: "unit",
+    0x02: "group",
+    0x03: "active_scene",
+    0x04: "scene",
+    0x06: "button",
+    0x0B: "unit_bitmap",
+    0x0D: "network_trace",
+    0x0F: "unit_mask",
+    0x10: "presence",
+    0x12: "input",
+    0xD0: "broadcast",
+}
+
+# Single-byte 0..255 percentage/level opcodes handled by firmware v46.1 0x15f2c.
+_SCALAR_LEVEL_OPCODES: frozenset[int] = frozenset(
+    {4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 50, 51, 52, 53, 56}
+)
+
+
+def _decode_target(
+    target: int,
+    payload: bytes,
+    *,
+    names: dict[int, str],
+    group_names: dict[int, str],
+    scene_names: dict[int, str],
+) -> tuple[int, str, int | None, str | None, list[int] | None, bytes, str]:
+    """Decode an INVOCATION target word and separate unit-bitmap suffixes."""
+    target_type = target & 255
+    target_hi = target >> 8
+    type_name = _TARGET_TYPE_NAMES.get(target_type, f"type_0x{target_type:02x}")
+    control_payload = payload
+    target_id: int | None = None
+    target_name: str | None = None
+    target_units: list[int] | None = None
+
+    if target_type == 0x00:
+        label = "All"
+    elif target_type == 0x01:
+        target_id = target_hi
+        target_name = names.get(target_hi)
+        label = f"Unit #{target_hi} ({target_name})" if target_name else f"Unit #{target_hi}"
+    elif target_type == 0x02:
+        target_id = target_hi
+        target_name = group_names.get(target_hi)
+        label = f"Group #{target_hi} ({target_name})" if target_name else f"Group #{target_hi}"
+    elif target_type in (0x03, 0x04):
+        target_id = target_hi
+        target_name = scene_names.get(target_hi)
+        prefix = "ActiveScene" if target_type == 0x03 else "Scene"
+        label = f"{prefix} #{target_hi} ({target_name})" if target_name else f"{prefix} #{target_hi}"
+    elif target_type in (0x06, 0x10, 0x12):
+        target_id = target_hi
+        target_name = names.get(target_hi)
+        prefix = "Sensor" if target_type == 0x10 else "Unit"
+        label = f"{prefix} #{target_hi} ({target_name})" if target_name else f"{prefix} #{target_hi}"
+    elif target_type == 0x0B:
+        prefix_len = target_hi
+        if prefix_len < len(payload):
+            control_payload = payload[:prefix_len]
+            base_unit = payload[prefix_len]
+            bitmap = payload[prefix_len + 1 :]
+            target_units = [
+                base_unit + byte_idx * 8 + bit
+                for byte_idx, byte_val in enumerate(bitmap)
+                for bit in range(8)
+                if byte_val & (1 << bit)
+            ]
+            label = f"Units {target_units}"
+        else:
+            label = f"target=0x{target:04x}"
+    else:
+        target_id = target_hi
+        label = f"target=0x{target:04x}"
+
+    return (
+        target_type,
+        type_name,
+        target_id,
+        target_name,
+        target_units,
+        control_payload,
+        label,
+    )
+
+
+def _decode_control_invocation(
+    opcode: int,
+    opcode_name: str,
+    target_type: int,
+    target_label: str,
+    payload: bytes,
+    *,
+    scene_names: dict[int, str],
+) -> dict[str, Any]:
+    """Decode verified, non-sensitive lighting/scene/presence control payloads.
+
+    Request-dependent and system/vendor/parameter opcodes intentionally stay opaque.
+    """
+    if opcode == 1 and len(payload) >= 1:
+        if len(payload) >= 2 and payload[0] == 0xFF and (payload[1] & 0x01):
+            return {"value": f"SetLevel restore -> {target_label}"}
+        level = payload[0]
+        pct = level / 255 * 100
+        return {
+            "numeric_value": pct,
+            "value": f"SetLevel {pct:.1f} % ({level}) -> {target_label}",
+        }
+    if opcode == 2 and len(payload) >= 1:
+        level = payload[0]
+        pct = level / 255 * 100
+        if len(payload) >= 3:
+            text = (
+                f"SetPhysicalLevel {pct:.1f} % ({level}, "
+                f"min={payload[1]}, max={payload[2]}) -> {target_label}"
+            )
+        else:
+            text = f"SetPhysicalLevel {pct:.1f} % ({level}) -> {target_label}"
+        return {"numeric_value": pct, "value": text}
+    if opcode == 3 and len(payload) >= 1:
+        kelvin = payload[0] * 50
+        return {
+            "numeric_value": kelvin,
+            "value": f"SetTemperature {kelvin} K -> {target_label}",
+        }
+    if opcode in _SCALAR_LEVEL_OPCODES and len(payload) >= 1:
+        raw = payload[0]
+        pct = raw / 255 * 100
+        short = opcode_name.removeprefix("Function")
+        return {
+            "numeric_value": pct,
+            "value": f"{short} {pct:.1f} % ({raw}) -> {target_label}",
+        }
+    if opcode == 7 and len(payload) >= 3:
+        hue_raw = int.from_bytes(payload[0:2], "little") & 0x3FF
+        sat_raw = payload[2]
+        hue = hue_raw * 360 / 1023
+        sat = sat_raw / 255 * 100
+        return {"value": f"SetColorHS H:{hue:.1f}° S:{sat:.1f} % -> {target_label}"}
+    if opcode == 54 and len(payload) in (3, 4):
+        if len(payload) == 4:
+            x = int.from_bytes(payload[0:2], "little") / 65535
+            y = int.from_bytes(payload[2:4], "little") / 65535
+        else:
+            packed = int.from_bytes(payload[0:3], "little")
+            x = ((packed >> 11) & 0x7FF) / 2047
+            y = (packed & 0x7FF) / 2047
+        return {"value": f"SetColorXY X:{x:.3f}, Y:{y:.3f} -> {target_label}"}
+    if opcode == 16 and len(payload) == 2:
+        scene_id, level = payload[0], payload[1]
+        sname = scene_names.get(scene_id)
+        scene_label = f"Scene #{scene_id} ({sname})" if sname else f"Scene #{scene_id}"
+        pct = level / 255 * 100
+        return {
+            "numeric_value": pct,
+            "value": f"SceneSwitch {scene_label} {pct:.1f} % ({level}) -> {target_label}",
+        }
+    if opcode in (37, 38, 39) and target_type == 0x10 and len(payload) >= 2:
+        raw_dur = int.from_bytes(payload[0:2], "big")
+        duration_s = (raw_dur & 0x7FFF) * 60 if (raw_dur & 0x8000) else raw_dur
+        short = opcode_name.removeprefix("Function")
+        return {
+            "numeric_value": duration_s,
+            "value": f"{short} {target_label} duration={duration_s}s",
+        }
+    if opcode == 48 and len(payload) >= 1:
+        return {"value": f"SetState ({len(payload)} B) -> {target_label}"}
+    return {}
+
 
 def input_observation(event: dict[str, Any]) -> dict[str, Any]:
     """Add the previous viewer's four-button labels without changing wire fields.
@@ -268,26 +440,51 @@ class NetworkEventDecoder:
         data: bytes,
         *,
         names: dict[int, str],
+        group_names: dict[int, str] | None = None,
+        scene_names: dict[int, str] | None = None,
         packet_sequence: int | None = None,
         arrival_sequence: int | None = None,
         timestamp: datetime | None = None,
     ) -> list[dict[str, Any]]:
-        """Expose received type 7 frames using Android 3.21.0 rp.S's field layout.
+        """Expose received type 7 frames using Android 3.21.0 rp.S and firmware layouts.
 
         ButtonEvent and NotifyInput remain distinct observations. No timing-based
         cross-source pairing or inferred long-press threshold is applied here.
-        Payload bytes outside the known input fields are intentionally opaque.
+        Verified lighting, scene and presence control payloads are summarized;
+        generic/request-dependent payloads remain intentionally opaque.
         """
         now = timestamp or datetime.now().astimezone()
+        groups = group_names or {}
+        scenes = scene_names or {}
         frames = parse_invocation_stream(data)
         result = []
         parsed = 0
         for frame in frames:
-            target_type = frame.target & 255
+            (
+                target_type,
+                target_type_name,
+                target_id,
+                target_name,
+                target_units,
+                control_payload,
+                target_label,
+            ) = _decode_target(
+                frame.target,
+                frame.payload,
+                names=names,
+                group_names=groups,
+                scene_names=scenes,
+            )
             origin_unit = frame.origin >> 8
             target_unit = frame.target >> 8
-            unit_id = target_unit if target_type in (6, 18) else origin_unit
-            row = {
+            if target_type in (6, 18):
+                unit_id = target_unit
+            elif origin_unit == 0 and target_type == 1:
+                unit_id = target_unit
+            else:
+                unit_id = origin_unit
+            opcode_name = _OPCODE_NAMES.get(frame.opcode, f"Function{frame.opcode}")
+            row: dict[str, Any] = {
                 "time": int(now.timestamp() * 1000),
                 "timestamp": now.isoformat(timespec="milliseconds"),
                 "unit": unit_id,
@@ -297,9 +494,7 @@ class NetworkEventDecoder:
                 "source_stream": "invocation",
                 "packet_type": 7,
                 "opcode": frame.opcode,
-                "opcode_name": _OPCODE_NAMES.get(
-                    frame.opcode, f"Function{frame.opcode}"
-                ),
+                "opcode_name": opcode_name,
                 "invocation_flags": frame.flags,
                 "respond": bool(frame.flags & 0x40),
                 "unique": bool(frame.flags & 0x80),
@@ -312,14 +507,19 @@ class NetworkEventDecoder:
                 "origin_handle": frame.origin_handle,
                 "target": frame.target,
                 "target_type": target_type,
+                "target_type_name": target_type_name,
+                "target_id": target_id,
+                "target_name": target_name,
                 "age": frame.age,
                 "payload_length": frame.payload_len,
                 "frame_offset": frame.offset,
                 "packet_sequence": packet_sequence,
                 "arrival_sequence": arrival_sequence,
             }
+            if target_units is not None:
+                row["target_units"] = target_units
             row["value"] = (
-                f"{row['opcode_name']} origin=0x{frame.origin:04x} target=0x{frame.target:04x}"
+                f"{opcode_name} origin=0x{frame.origin:04x} target=0x{frame.target:04x}"
             )
             if target_type == 6 and 29 <= frame.opcode <= 36:
                 row["source_stream"] = "button_event"
@@ -368,6 +568,17 @@ class NetworkEventDecoder:
                             "value": f"NotifyInput[{index}] channel={b1 & 7} code=0x{code:02x} value16={value}",
                         }
                     )
+            else:
+                row.update(
+                    _decode_control_invocation(
+                        frame.opcode,
+                        opcode_name,
+                        target_type,
+                        target_label,
+                        control_payload,
+                        scene_names=scenes,
+                    )
+                )
             row.update(input_observation(row))
             result.append(row)
             parsed = (

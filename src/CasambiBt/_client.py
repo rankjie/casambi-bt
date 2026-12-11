@@ -59,6 +59,7 @@ class IncommingPacketType(IntEnum):
 class ProtocolMode(Enum):
     EVO = auto()
     CLASSIC = auto()
+    MESH_DONGLE = auto()
 
 
 class _LogBurstLimiter:
@@ -86,6 +87,23 @@ class _LogBurstLimiter:
 MIN_VERSION: Final[int] = 10
 MAX_VERSION: Final[int] = 11
 
+# Firmware-verified EVO key exchange trailer (v46.1 0x1cac0 / 0x1c0ee, v50.0 0x1e142 / 0x1e2f4):
+# - Byte 65: client protocol version (>= 13 enables extended target types and full mirror).
+# - Byte 66: OR'd into conn->flags (bit 0 enables notifications, bit 1 bypasses the gateway's
+#   Type 7 opcode/target_type filter so all mesh invocations are streamed over GATT).
+EVO_CLIENT_PROTOCOL_VERSION: Final[int] = 0x0D
+EVO_FLAG_NOTIFY: Final[int] = 0x01
+EVO_FLAG_ALL_INVOCATIONS: Final[int] = 0x02
+
+
+def _resolve_evo_all_invocations(all_invocations: bool | None) -> bool:
+    if all_invocations is not None:
+        return bool(all_invocations)
+    env = os.environ.get("CASAMBI_BT_EVO_ALL_INVOCATIONS")
+    if env is None:
+        return True
+    return env.strip().lower() not in ("0", "false", "no", "off")
+
 # Generous defaults so slow ESPHome BLE proxies never falsely time out while
 # wedged proxies/nodes always fail cleanly instead of hanging forever.
 HANDSHAKE_TIMEOUT: Final[float] = 15.0
@@ -103,6 +121,7 @@ class CasambiClient:
         network: Network,
         invocationCallback: Callable[[bytes, int | None, int], None] | None = None,
         receiveDiagnosticCallback: Callable[[dict[str, Any]], None] | None = None,
+        allInvocations: bool | None = None,
     ) -> None:
         self._gattClient: BleakClient = None  # type: ignore[assignment]
         self._notifySignal = asyncio.Event()
@@ -146,6 +165,9 @@ class CasambiClient:
         self._dataCharUuid: str | None = None
         # EVO only: protocolVersion from the device-provided NodeInfo (byte1).
         self._deviceProtocolVersion: int | None = None
+        # EVO only: set bit 1 (0x02) in key-exchange byte 66 so the gateway mirrors all
+        # mesh invocations over GATT Type 7 instead of filtering to switch/trace opcodes.
+        self._allInvocations: bool = _resolve_evo_all_invocations(allInvocations)
 
         # Classic protocol state
         self._classicConnHash8: bytes | None = None
@@ -187,6 +209,13 @@ class CasambiClient:
     @property
     def protocolMode(self) -> ProtocolMode | None:
         return self._protocolMode
+
+    @property
+    def evoClientFlags(self) -> int:
+        """Return byte 66 of the EVO key exchange response."""
+        return EVO_FLAG_NOTIFY | (
+            EVO_FLAG_ALL_INVOCATIONS if self._allInvocations else 0
+        )
 
     @property
     def is_link_alive(self) -> bool:
@@ -1000,14 +1029,21 @@ class CasambiClient:
             # Respond to key exchange
             self._exchStep = 2
             pubNums = self._pubKey.public_numbers()
-            # Match the network-client trailer in Android 3.21.0 lr.k0().
+            # Firmware v46.1 (0x1cac0/0x1c0ee) & v50.0 (0x1e142/0x1e2f4):
+            # byte 65 = client_proto (0x0D), byte 66 = conn->flags (0x01 notify | 0x02 all invocations).
+            clientFlags = self.evoClientFlags
+            self._logger.debug(
+                "Sending EVO key exchange response (proto=%d, flags=0x%02x).",
+                EVO_CLIENT_PROTOCOL_VERSION,
+                clientFlags,
+            )
             keyExchResponse = struct.pack(
                 ">B32s32sBB",
                 0x2,
                 pubNums.x.to_bytes(32, byteorder="little", signed=False),
                 pubNums.y.to_bytes(32, byteorder="little", signed=False),
-                0x0D,
-                0x1,
+                EVO_CLIENT_PROTOCOL_VERSION,
+                clientFlags,
             )
             try:
                 await asyncio.wait_for(

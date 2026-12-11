@@ -234,16 +234,17 @@ class SwitchEventStreamDecoder:
             )
 
         stats.frames_ignored += 1
-        self._logger.debug(
-            "[CASAMBI_INVOKE_IGNORED] packet=%s opcode=0x%02x origin=0x%04x target=0x%04x age=0x%04x flags=0x%04x payload=%s",
-            packet_seq,
-            frame.opcode,
-            frame.origin,
-            frame.target,
-            frame.age,
-            frame.flags,
-            b2a(frame.payload),
-        )
+        if self._logger.isEnabledFor(logging.DEBUG):
+            self._logger.debug(
+                "[CASAMBI_INVOKE_IGNORED] packet=%s opcode=0x%02x origin=0x%04x target=0x%04x age=0x%04x flags=0x%04x payload=%s",
+                packet_seq,
+                frame.opcode,
+                frame.origin,
+                frame.target,
+                frame.age,
+                frame.flags,
+                b2a(frame.payload),
+            )
         return None
 
     def _decode_button_frame(

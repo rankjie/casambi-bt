@@ -53,9 +53,14 @@ Display timestamps use ISO 8601; fixture string localization uses English when
 available. App-resource-only translations are not bundled with this library.
 
 The computer is an authenticated BLE/GATT client connected through a Casambi
-device. It is not provisioned as a luminaire or mesh relay. Received data can
-describe other mesh devices, but neither app source nor this implementation proves
-that firmware forwards every mesh message, retransmission or internal operation.
+device. It is not provisioned as a luminaire or RF mesh relay (Casambi Evolution's
+raw RF mesh runs on odd MHz channels with proprietary `Nrf_2Mbit` PHY and custom
+access addresses, which require Nordic nRF52 radio hardware). However, firmware
+analysis of Evolution `v46.1` and `v50.0` confirmed that setting client flag bit
+`0x02` (`0x03` = `0x01 | 0x02`) in the EVO key-exchange trailer instructs the
+connected node to bypass its GATT Type 7 filter and stream all non-local mesh
+invocations in its invocation table. This still observes what reaches the
+connected gateway node; RF drops before that node are not recovered over GATT.
 
 ## Type 7 contract
 
@@ -108,13 +113,67 @@ Missing `input_value16` is `None`, distinct from an explicitly received zero. Th
 official log prints zero for a missing value. The event retains the known two- or
 four-byte record; additional bytes remain opaque.
 
-Every received frame retains its flags, origin, target, optional handle, age,
-lifetime, frame offset, transport packet sequence and arrival sequence. Known input
-records additionally expose `interpreted_payload_hex`. Other opcodes expose only
-metadata and payload length: generic Response, Parameter, SystemService, ExtPacket
-and vendor payloads have request-dependent contracts and are not generically
-published into the browser or LAN. Truncated streams produce an explicit
-`malformed_invocation` diagnostic without dumping the unparsed bytes.
+Every received frame retains its flags, origin, target, `target_type_name`,
+`target_id`, `target_name` (and `target_units` for `unit_bitmap` `0x0B` frames),
+optional handle, age, lifetime, frame offset, transport packet sequence and
+arrival sequence. Known input records additionally expose `interpreted_payload_hex`.
+Verified lighting, scene and presence control opcodes (`FunctionSetLevel`,
+`FunctionSetPhysicalLevel`, `FunctionSetTemperature`, `FunctionSetVertical`,
+`FunctionSetWhite`, `FunctionSetWhiteColorBalance`, `FunctionSetDimmer0..3`,
+`FunctionSetElement0..7`, `FunctionSetTwLevel`, `FunctionSetColorHS`,
+`FunctionSetColorXY`, `FunctionSceneSwitch`, `FunctionPresence/Presence2/Absence`,
+`FunctionSetState`) decode safe human-readable target and control summaries.
+Other opcodes expose only metadata and payload length: generic Response,
+ResponseTrace, Parameter, SystemService, ExtPacket, DALI and vendor payloads have
+request-dependent contracts and are not generically published into the browser or
+LAN. Truncated streams produce an explicit `malformed_invocation` diagnostic
+without dumping the unparsed bytes.
+
+### Firmware-verified EVO key-exchange flags (`0x0D`, `0x03`)
+
+Disassembly of Evolution firmware (`v46.1` at `0x1cac0..0x1cae0` /
+`0x1c0de..0x1c1dc` and `v50.0` at `0x1e142..0x1e158` / `0x1e2f4..0x1e37c`)
+resolved the exact meaning of the two trailing bytes in the 67-byte EVO ECDH
+key-exchange response (`02 | public_key[64] | byte65 | byte66`):
+
+- **Byte 65 (`0x0D` = 13):** `client_protocol_version` (`conn_ctx + 0x07`). Must
+  be `>= 13` to enable extended target types (`0x0D`, `0x13..0x16`, `0xD0`) and
+  the full-mesh invocation mirror check.
+- **Byte 66 (`conn->flags`, OR'd into `conn + 0x18`, initialized to `0x01`):**
+  - Bit 0 (`0x01`): enables GATT notifications (sent by Android 3.21.0 `lr.k0`).
+  - Bit 1 (`0x02`): gateway promiscuous / all-invocations flag. When
+    `client_proto >= 13 && ((conn->flags & 0x02) || g_is_gateway_hw)`, the node
+    bypasses its Type 7 opcode/target_type filter and forwards every non-local
+    invocation (`!(inv->flags & 0x08)`) from `g_mesh_ctx->invocations` over GATT
+    Type 7. Third-party `FunctionResponse` (`0x00`) frames are automatically
+    rewritten by firmware to `FunctionResponseTrace` (`0x48` / 72).
+
+Without bit `0x02`, the node drops mesh invocations targeting `all` (`0x00`),
+`unit` (`0x01`), `group` (`0x02`), `active_scene` (`0x03`), `scene` (`0x04`),
+`unit_bitmap` (`0x0B`), `unit_mask` (`0x0F`), and `presence` (`0x10`), forwarding
+only `FunctionDeviceEvent_0..7`, switch/input/trace target types, `SystemService`,
+`MeshFU`, and direct responses to the gateway unit itself.
+
+`casambi-bt` now defaults to `0x0D, 0x03` (`EVO_FLAG_NOTIFY | EVO_FLAG_ALL_INVOCATIONS`).
+Pass `Casambi.connect(..., allInvocations=False)` or set
+`CASAMBI_BT_EVO_ALL_INVOCATIONS=0` to revert to `0x0D, 0x01`.
+
+### Verified `target_type` values (`target & 0xFF`, firmware `v46.1` `0x15cd2`)
+
+| Value | `target_type_name` | High byte (`target >> 8`) meaning |
+| --- | --- | --- |
+| `0x00` | `all` | `0` (network-wide broadcast) |
+| `0x01` | `unit` | Target unit ID |
+| `0x02` | `group` | Target group ID |
+| `0x03` | `active_scene` | Units whose currently active scene matches this ID |
+| `0x04` | `scene` | Target scene ID |
+| `0x06` | `button` | Switch unit ID (`FunctionButtonEvent0..7`, `AcquireSwitchSession`) |
+| `0x0B` | `unit_bitmap` | Control payload prefix length; trailing bytes hold `base_unit` + unit bitmap |
+| `0x0D` | `network_trace` | Network trace target |
+| `0x0F` | `unit_mask` | Masked unit ID match |
+| `0x10` | `presence` | Presence/absence sensor unit ID (`FunctionPresence/Presence2/Absence`) |
+| `0x12` | `input` | Input unit ID (`FunctionNotifyInput0..7`) |
+| `0xD0` | `broadcast` | Unconditional broadcast (e.g. `FunctionNotifyTelemetry`) |
 
 ## Legacy switch semantics
 
@@ -179,19 +238,56 @@ An independent comparison found a concrete EVO handshake discrepancy. Official
 Android 3.21.0 `lr.k0` sends `02 | public_key[64] | 0d | 01` for network
 connections; `ir.I()` selects the final `01` when the connection has a network
 connector. Direct device operations still include `0d`. The former library sent
-`02 | public_key[64] | 01`. The network handshake now matches the official bytes.
-The formal meaning of `0d` is unknown; there is no firmware-side parser in the APK.
-This protocol correction is not evidence that it caused or fixed intermittent
-wireless event loss. No additional wireless event CCCD, receive ACK, resend request
-or independent advertisement-input parser was found in the inspected app paths.
+`02 | public_key[64] | 01`. Subsequent firmware disassembly (`v46.1` and `v50.0`)
+confirmed that `0d` is `client_protocol_version = 13` and the final byte is OR'd
+into `conn->flags`, where bit `0x02` (`03`) unlocks full-mesh Type 7 invocation
+mirroring (see above). Aligning to `0d 01` did not eliminate intermittent
+wireless press loss, because `0x06`/`0x12` switch frames were already passed by
+the standard filter. No additional wireless event CCCD, receive ACK, resend
+request or independent advertisement-input parser was found in the inspected app
+or firmware paths.
 
 The aligned handshake was accepted by the real network. In the subsequent
 12:16–12:17 Entry capture, 20 distinct NotifyInput releases had 16 ButtonEvent
 presses; the missing press groups were 12:16:24, 12:16:32, 12:16:42 and 12:17:18.
 All 112 received EVO packets had consecutive sequence numbers, zero signature
 failures and zero receive-processing exceptions. NodeInfo identified gateway unit
-25. Changing the handshake did not eliminate the reproduced loss. Neither test
-identifies whether the switch, the mesh path or gateway forwarding lost the press.
+25. Changing the handshake did not eliminate the reproduced loss.
+
+Subsequent disassembly of Evolution firmware `v46.1` (`0x1563c`, invocation
+insertion into `g_mesh_ctx->invocations`) identified the concrete firmware
+mechanism behind both observed loss patterns:
+
+1. Wireless `ButtonEvent` frames (`flags = 0x0803`) carry `unique = 0` and a
+   1-second lifetime (`lifetime = 1`).
+2. For `unique == 0` invocations (`0x15672..0x15696`), the firmware matches
+   existing table entries solely by `(opcode, target)` — the same switch unit
+   and button index — and overwrites the existing entry in-place (`0x156c4`)
+   whenever an incoming frame has a smaller `age`.
+3. On a typical short click (~130–200 ms between press and release):
+   - **Missing `ButtonEvent` press (e.g., Entry):** If the release arrives at
+     the gateway (or a relay) before the press is flushed over GATT, the release
+     has a smaller `age` and overwrites the press in-place inside
+     `g_mesh_ctx->invocations`, permanently discarding the press. Because mains
+     nodes forward `NotifyInput` only for `release`/`hold`/`release_after_hold`
+     (never `press`), no second source recovers the lost press.
+   - **Missing `ButtonEvent` release (e.g., Longpanel-Right):** If the press was
+     already flushed over GATT (setting the per-connection `sent_to_gatt` bit
+     `0x04`/`0x08` at `+0x2f`) and the release overwrites the same slot within
+     the 1-second lifetime, `0x156e2..0x156f6` preserves the old `0x0C`
+     `sent_to_gatt` bits specifically for `target_type in (0x06, 0x12)`, suppressing
+     GATT transmission of that release unless a later lower-`age` relay copy
+     clears those bits. `NotifyInput` still delivers the release through its
+     separate `target_type = 0x12` slot.
+
+Because `0x06` and `0x12` were already passed by the standard `0x01` GATT filter,
+enabling `flags = 0x03` does not prevent this in-table overwrite (though it does
+surface `FunctionAcquireSwitchSession` `0x2A` and any downstream lighting/scene
+control invocations triggered by the switch). Practical mitigations over BLE GATT
+are: trigger short-press automations on `button_release` instead of `button_press`,
+and pin the GATT connection to a mains node physically close to the wireless
+switch. Eliminating gateway-table overwrites completely requires passive RF mesh
+capture on Nordic nRF52 radio hardware.
 
 ## Local Mac demo
 

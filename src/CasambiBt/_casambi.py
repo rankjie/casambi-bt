@@ -12,6 +12,7 @@ from httpx import AsyncClient, RequestError, Timeout
 from ._backup import createBackup, restoreBackup
 from ._cache import Cache
 from ._client import CasambiClient, ConnectionState, IncommingPacketType, ProtocolMode
+from ._dongle_client import CasambiDongleClient
 from ._network import SESSION_CACHE_FILE, Network
 from ._network_events import NetworkEventDecoder
 from ._operation import OpCode, OperationsContext
@@ -31,7 +32,7 @@ class Casambi:
         httpClient: AsyncClient | None = None,
         cachePath: Path | None = None,
     ) -> None:
-        self._casaClient: CasambiClient | None = None
+        self._casaClient: CasambiClient | CasambiDongleClient | None = None
         self._casaNetwork: Network | None = None
 
         self._unitChangedCallbacks: list[Callable[[Unit], None]] = []
@@ -105,7 +106,7 @@ class Casambi:
             return False
         if client._connectionState != ConnectionState.AUTHENTICATED:
             return False
-        if isinstance(client, CasambiClient):
+        if isinstance(client, CasambiClient | CasambiDongleClient):
             return client.is_link_alive
         return True  # type: ignore[unreachable]
 
@@ -124,7 +125,7 @@ class Casambi:
         """Return observed connection metadata, without authentication material."""
         if not self.connected:
             return None
-        client = cast(CasambiClient, self._casaClient)
+        client = cast(CasambiClient | CasambiDongleClient, self._casaClient)
         mode = client.protocolMode
         assert mode is not None, "Authenticated client has no protocol mode"
         return {
@@ -142,6 +143,11 @@ class Casambi:
         *,
         networkAddress: str | None = None,
         preferCache: bool = False,
+        allInvocations: bool | None = None,
+        donglePort: str | None = None,
+        dongleUnitId: int | None = None,
+        dongleTxEnabled: bool = True,
+        dongleListenBleAdv: bool = False,
     ) -> None:
         """Connect and authenticate to a network.
 
@@ -153,6 +159,19 @@ class Casambi:
         :param preferCache: Use the cached network configuration without
             contacting the casambi servers if one exists. Use `refreshNetwork`
             to check for a newer configuration afterwards.
+        :param allInvocations: On EVO networks, set client flag bit 1 (byte 66 = 0x03)
+            during key exchange so the gateway streams all mesh invocations over GATT
+            Type 7 instead of filtering to switch/trace opcodes. Defaults to True
+            (or ``CASAMBI_BT_EVO_ALL_INVOCATIONS`` env var when ``None``).
+        :param donglePort: Optional serial device path (e.g. ``/dev/serial/by-id/...``)
+            for a flashed nRF52840 Casambi RF Mesh USB Dongle. When set, connects
+            directly to the Casambi Evolution RF mesh without Bluetooth GATT.
+        :param dongleUnitId: Virtual mesh unit ID (1..250) used by the dongle when
+            transmitting commands. ``None`` selects an unused ID automatically.
+        :param dongleTxEnabled: Allow active RF mesh TX control through the dongle
+            (set ``False`` for passive RF sniffer mode).
+        :param dongleListenBleAdv: Also listen on BLE advertising channels 37/38/39
+            in the dongle's RF hopping cycle.
         :raises AuthenticationError: The supplied password is invalid.
         :raises ProtocolError: The network did not follow the expected protocol.
         :raises NetworkNotFoundError: No network was found under the supplied address.
@@ -172,14 +191,57 @@ class Casambi:
 
         self._logger.info(f"Trying to connect to casambi network {addr}...")
 
+        network = await self._loadNetwork(
+            networkAddress if networkAddress is not None else addr,
+            password,
+            forceOffline=forceOffline,
+            preferCache=preferCache,
+        )
+
+        # Release any previous BLE or dongle client before opening a new one.
+        if self._casaClient is not None:
+            await self.disconnectClient()
+
+        self._casaNetwork = network
+        if donglePort:
+            self._casaClient = CasambiDongleClient(
+                donglePort,
+                self._dataCallback,
+                self._disconnectCallback,
+                self._casaNetwork,
+                invocationCallback=self._invocationCallback,
+                receiveDiagnosticCallback=self._receiveDiagnosticCallback,
+                unitId=dongleUnitId,
+                txEnabled=dongleTxEnabled,
+                listenBleAdv=dongleListenBleAdv,
+            )
+        else:
+            self._casaClient = CasambiClient(
+                addr_or_device,
+                self._dataCallback,
+                self._disconnectCallback,
+                self._casaNetwork,
+                invocationCallback=self._invocationCallback,
+                receiveDiagnosticCallback=self._receiveDiagnosticCallback,
+                allInvocations=allInvocations,
+            )
+        await self._connectClient()
+
+    async def _loadNetwork(
+        self,
+        address: str,
+        password: str,
+        *,
+        forceOffline: bool = False,
+        preferCache: bool = False,
+    ) -> Network:
+        """Load and authenticate network metadata/keys without opening a radio transport."""
         if not self._httpClient:
             self._httpClient = AsyncClient(timeout=Timeout(15.0, connect=10.0))
 
         # Retrieve network information into a local Network first so a failed
         # connect never destroys a previously loaded network snapshot.
-        uuid = (networkAddress if networkAddress is not None else addr).replace(
-            ":", ""
-        ).lower()
+        uuid = address.replace(":", "").lower()
         await self._cache.setUuid(uuid)
         network = Network(uuid, self._httpClient, self._cache)
         await network.load()
@@ -195,21 +257,23 @@ class Casambi:
             forceOffline = True
 
         await network.update(forceOffline)
+        return network
 
-        # Release any previous BLE client before opening a new one.
-        if self._casaClient is not None:
-            await self.disconnectClient()
-
-        self._casaNetwork = network
-        self._casaClient = CasambiClient(
-            addr_or_device,
-            self._dataCallback,
-            self._disconnectCallback,
-            self._casaNetwork,
-            invocationCallback=self._invocationCallback,
-            receiveDiagnosticCallback=self._receiveDiagnosticCallback,
+    async def fetchNetwork(
+        self,
+        address: str,
+        password: str,
+        forceOffline: bool = False,
+        *,
+        preferCache: bool = False,
+    ) -> None:
+        """Fetch and cache network configuration without opening a Bluetooth or RF link."""
+        self._casaNetwork = await self._loadNetwork(
+            address,
+            password,
+            forceOffline=forceOffline,
+            preferCache=preferCache,
         )
-        await self._connectClient()
 
     async def refreshNetwork(self, password: str) -> bool:
         """Check the cloud for a newer network configuration.
@@ -259,23 +323,27 @@ class Casambi:
         return await restoreBackup(self._cache, backup)
 
     async def _connectClient(self) -> None:
-        """Initiate the bluetooth connection."""
+        """Initiate the Bluetooth or RF Mesh Dongle connection."""
         self._networkEventDecoder.reset()
-        self._casaClient = cast(CasambiClient, self._casaClient)
-        await self._casaClient.connect()
+        client = cast(CasambiClient | CasambiDongleClient, self._casaClient)
+        await client.connect()
         try:
-            if self._casaClient.protocolMode == ProtocolMode.EVO:
+            if client.protocolMode == ProtocolMode.EVO:
                 # EVO requires key exchange + authenticate.
-                await self._casaClient.exchangeKey()
-                await self._casaClient.authenticate()
-            elif self._casaClient.protocolMode == ProtocolMode.CLASSIC:
+                await client.exchangeKey()  # type: ignore[union-attr]
+                await client.authenticate()  # type: ignore[union-attr]
+            elif client.protocolMode == ProtocolMode.CLASSIC:
                 # Classic needs an init write to trigger state broadcasts.
                 # In EVO the key exchange/auth handshake implicitly signals the
                 # device; Classic has no such handshake so we send a time-sync.
-                await self._casaClient.classicSendInit()
+                await client.classicSendInit()  # type: ignore[union-attr]
+            elif client.protocolMode == ProtocolMode.MESH_DONGLE:
+                # CasambiDongleClient.connect() already verified PING/PONG and
+                # configured the RF radio with the network's UUID and mesh key.
+                pass
         except BaseException:
             try:
-                await asyncio.shield(self._casaClient.disconnect())
+                await asyncio.shield(client.disconnect())
             except Exception:
                 self._logger.debug(
                     "Failed to clean up client after handshake error.", exc_info=True
@@ -744,15 +812,36 @@ class Casambi:
         self, data: bytes, packet_seq: int | None, arrival_sequence: int
     ) -> None:
         if self._networkEventCallbacks:
+            has_network = (
+                self._casaNetwork is not None and bool(self._casaNetwork._networkRevision)
+            )
             names = (
-                {unit.deviceId: unit.name for unit in self._casaNetwork.units}
-                if self._casaNetwork is not None and self._casaNetwork._networkRevision
+                {unit.deviceId: unit.name for unit in getattr(self._casaNetwork, "units", ())}
+                if has_network
+                else {}
+            )
+            group_names = (
+                {
+                    group.groudId: group.name
+                    for group in getattr(self._casaNetwork, "groups", ())
+                }
+                if has_network
+                else {}
+            )
+            scene_names = (
+                {
+                    scene.sceneId: scene.name
+                    for scene in getattr(self._casaNetwork, "scenes", ())
+                }
+                if has_network
                 else {}
             )
             self._emitNetworkEvents(
                 self._networkEventDecoder.decode_invocations(
                     data,
                     names=names,
+                    group_names=group_names,
+                    scene_names=scene_names,
                     packet_sequence=packet_seq,
                     arrival_sequence=arrival_sequence,
                 )

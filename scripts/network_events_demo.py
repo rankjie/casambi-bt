@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from CasambiBt import Casambi, Unit, discover  # noqa: E402
 from CasambiBt._cache import CACHE_VERSION, Cache  # noqa: E402
-from CasambiBt._client import CasambiClient  # noqa: E402
+from CasambiBt._client import CasambiClient, EVO_CLIENT_PROTOCOL_VERSION  # noqa: E402
 from CasambiBt._network import Network  # noqa: E402
 from CasambiBt._network_events import input_observation  # noqa: E402
 
@@ -349,7 +349,10 @@ async def connect_cached(
                 "stage": "connection",
                 "gateway_unit": casa._casaClient._unit,
                 "device_protocol": casa._casaClient._deviceProtocolVersion,
-                "handshake_trailer": "0d01",
+                "handshake_trailer": (
+                    f"{EVO_CLIENT_PROTOCOL_VERSION:02x}"
+                    f"{casa._casaClient.evoClientFlags:02x}"
+                ),
             }
         )
 

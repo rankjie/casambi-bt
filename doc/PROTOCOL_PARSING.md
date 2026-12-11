@@ -47,6 +47,14 @@ Implementation entrypoints:
 
 Decrypted type `0x07` is a stream of INVOCATION frames (it is *not* a custom "0x08/0x10 switch message" transport).
 
+### Gateway Forwarding Filter & Full-Mesh Flag (`0x0D`, `0x03`)
+
+During EVO ECDH key exchange (`Type 0x02` write to `CASA_AUTH_CHAR_UUID`), the 2-byte trailer after the 64-byte public key controls Type 7 forwarding in Evolution firmware (`v46.1` `0x1cac0` / `0x1c0de`, `v50.0` `0x1e142` / `0x1e2f4`):
+
+- Byte 65 = `0x0D` (`13`): `client_protocol_version`
+- Byte 66 = `0x01` (standard Android app): gateway filters Type 7 to switch/input/device-event/trace opcodes and drops general mesh invocations (`unit`, `group`, `scene`, `all`, `presence`, etc.).
+- Byte 66 = `0x03` (`0x01 | 0x02`, default in `casambi-bt-revamped`): sets `conn->flags` bit 1, bypassing the gateway's Type 7 filter so **all non-local mesh invocations** in `g_mesh_ctx->invocations` are streamed over GATT Type 7 (with third-party `FunctionResponse` rewritten to `0x48` `FunctionResponseTrace`). Set `CASAMBI_BT_EVO_ALL_INVOCATIONS=0` or pass `allInvocations=False` to revert to `0x01`.
+
 Android parsing (`C1775b.Q`) reads:
 - `flags` (uint16)
 - `opcode` (uint8) -> `EnumC1777d.h(byte)`
@@ -60,8 +68,8 @@ Python implementation:
 - `casambi-bt/src/CasambiBt/_invocation.py` `parse_invocation_stream()`
 
 Useful derived fields:
-- `target_type = target & 0xFF`
-- `unit_id = (target >> 8) & 0xFF`
+- `target_type = target & 0xFF` (`0x00` all, `0x01` unit, `0x02` group, `0x03` active_scene, `0x04` scene, `0x06` button, `0x0B` unit_bitmap, `0x0D` network_trace, `0x0F` unit_mask, `0x10` presence, `0x12` input, `0xD0` broadcast — verified from Evolution firmware `v46.1` `0x15cd2`)
+- `unit_id = (target >> 8) & 0xFF` (for `0x01`, `0x06`, `0x10`, `0x12`; group ID for `0x02`; scene ID for `0x03`/`0x04`; payload prefix length for `0x0B` `unit_bitmap`)
 
 ### Switch "Button Stream" (target_type 0x06)
 
