@@ -225,6 +225,7 @@ class CasambiDongleClient:
         self._peerRssi: dict[int, int] = {}
         self._peerChallenges: dict[int, int] = {}
         self._lastPeerStateSeq: dict[int, int] = {}
+        self._currentRxMetadata: dict[str, Any] | None = None
 
     @property
     def protocolMode(self) -> ProtocolMode:
@@ -252,6 +253,11 @@ class CasambiDongleClient:
     def peerRssi(self) -> dict[int, int]:
         """Latest observed RF RSSI (dBm) per Casambi unit ID."""
         return dict(self._peerRssi)
+
+    @property
+    def currentRxMetadata(self) -> dict[str, Any] | None:
+        """RF metadata for the mesh packet currently being dispatched, if any."""
+        return self._currentRxMetadata
 
     async def connect(self) -> None:
         """Open the USB Dongle, verify firmware, and start RF Mesh RX (+ active TX)."""
@@ -543,52 +549,62 @@ class CasambiDongleClient:
             wire_length=len(rx.pdu),
             verified=True,
             packet_type=diag_ptype,
+            rf_rssi_dbm=rx.rssi_dbm,
+            rf_channel_mhz=rx.freq_mhz,
         )
 
-        if mesh_pkt.pkt_type == MESH_PKT_UNIT_STATE:
-            _, records = parse_mesh_pkt_type1(mesh_pkt.plaintext)
-            for rec in records:
-                self._dispatch_unit_state(rec.to_callback_dict(), state_seq=rec.state_seq)
+        self._currentRxMetadata = {
+            "rf_rssi_dbm": rx.rssi_dbm,
+            "rf_channel_mhz": rx.freq_mhz,
+            "rf_src_unit": mesh_pkt.src_unit,
+        }
+        try:
+            if mesh_pkt.pkt_type == MESH_PKT_UNIT_STATE:
+                _, records = parse_mesh_pkt_type1(mesh_pkt.plaintext)
+                for rec in records:
+                    self._dispatch_unit_state(rec.to_callback_dict(), state_seq=rec.state_seq)
 
-        elif mesh_pkt.pkt_type == MESH_PKT_HEARTBEAT:
-            hb = parse_mesh_pkt_type2(mesh_pkt.plaintext)
-            if hb is not None:
-                self._peerChallenges[mesh_pkt.src_unit] = hb.challenge
+            elif mesh_pkt.pkt_type == MESH_PKT_HEARTBEAT:
+                hb = parse_mesh_pkt_type2(mesh_pkt.plaintext)
+                if hb is not None:
+                    self._peerChallenges[mesh_pkt.src_unit] = hb.challenge
 
-        elif mesh_pkt.pkt_type == MESH_PKT_INVOCATIONS:
-            parsed = parse_mesh_pkt_type3(mesh_pkt.plaintext)
-            if parsed is not None:
-                _, inv_bytes = parsed
+            elif mesh_pkt.pkt_type == MESH_PKT_INVOCATIONS:
+                parsed = parse_mesh_pkt_type3(mesh_pkt.plaintext)
+                if parsed is not None:
+                    _, inv_bytes = parsed
+                    if inv_bytes:
+                        self._dispatch_invocations(inv_bytes, pkt_seq32, arrival_seq, rx.pdu)
+
+            elif mesh_pkt.pkt_type == MESH_PKT_SLEEP_STATE:
+                state_bytes = parse_mesh_pkt_type4(mesh_pkt.plaintext)
+                if state_bytes:
+                    self._dispatch_unit_state(
+                        {
+                            "id": mesh_pkt.src_unit,
+                            "online": True,
+                            "on": True,
+                            "state": state_bytes,
+                            "flags": 0x03,
+                            "prio": 0,
+                            "state_len": len(state_bytes),
+                            "padding_len": 0,
+                            "con": 0,
+                            "sid": 0,
+                            "extra_byte": 0xFF,
+                            "extra_float": 1.0,
+                        },
+                        state_seq=None,
+                    )
+
+            elif mesh_pkt.pkt_type == MESH_PKT_STATE_AND_INVOCATIONS:
+                _, rec, inv_bytes = parse_mesh_pkt_type9(mesh_pkt.plaintext)
+                if rec is not None:
+                    self._dispatch_unit_state(rec.to_callback_dict(), state_seq=rec.state_seq)
                 if inv_bytes:
                     self._dispatch_invocations(inv_bytes, pkt_seq32, arrival_seq, rx.pdu)
-
-        elif mesh_pkt.pkt_type == MESH_PKT_SLEEP_STATE:
-            state_bytes = parse_mesh_pkt_type4(mesh_pkt.plaintext)
-            if state_bytes:
-                self._dispatch_unit_state(
-                    {
-                        "id": mesh_pkt.src_unit,
-                        "online": True,
-                        "on": True,
-                        "state": state_bytes,
-                        "flags": 0x03,
-                        "prio": 0,
-                        "state_len": len(state_bytes),
-                        "padding_len": 0,
-                        "con": 0,
-                        "sid": 0,
-                        "extra_byte": 0xFF,
-                        "extra_float": 1.0,
-                    },
-                    state_seq=None,
-                )
-
-        elif mesh_pkt.pkt_type == MESH_PKT_STATE_AND_INVOCATIONS:
-            _, rec, inv_bytes = parse_mesh_pkt_type9(mesh_pkt.plaintext)
-            if rec is not None:
-                self._dispatch_unit_state(rec.to_callback_dict(), state_seq=rec.state_seq)
-            if inv_bytes:
-                self._dispatch_invocations(inv_bytes, pkt_seq32, arrival_seq, rx.pdu)
+        finally:
+            self._currentRxMetadata = None
 
     def _dispatch_unit_state(
         self, state_dict: dict[str, Any], *, state_seq: int | None
@@ -651,15 +667,20 @@ class CasambiDongleClient:
         wire_length: int,
         verified: bool,
         packet_type: int | None,
+        rf_rssi_dbm: int | None = None,
+        rf_channel_mhz: int | None = None,
     ) -> None:
         if self._receiveDiagnosticCallback is not None:
-            self._receiveDiagnosticCallback(
-                {
-                    "stage": "evo_receive",
-                    "arrival_sequence": arrival_seq,
-                    "packet_sequence": packet_seq,
-                    "wire_length": wire_length,
-                    "verified": verified,
-                    "packet_type": packet_type,
-                }
-            )
+            payload: dict[str, Any] = {
+                "stage": "evo_receive",
+                "arrival_sequence": arrival_seq,
+                "packet_sequence": packet_seq,
+                "wire_length": wire_length,
+                "verified": verified,
+                "packet_type": packet_type,
+            }
+            if rf_rssi_dbm is not None:
+                payload["rf_rssi_dbm"] = rf_rssi_dbm
+            if rf_channel_mhz is not None:
+                payload["rf_channel_mhz"] = rf_channel_mhz
+            self._receiveDiagnosticCallback(payload)

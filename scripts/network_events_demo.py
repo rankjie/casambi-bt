@@ -28,7 +28,15 @@ from bleak.backends.scanner import AdvertisementData
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from CasambiBt import Casambi, Unit, discover  # noqa: E402
+from CasambiBt import (  # noqa: E402
+    Casambi,
+    CasambiDongleClient,
+    Group,
+    Scene,
+    Unit,
+    discover,
+    discover_dongles,
+)
 from CasambiBt._cache import CACHE_VERSION, Cache  # noqa: E402
 from CasambiBt._client import CasambiClient, EVO_CLIENT_PROTOCOL_VERSION  # noqa: E402
 from CasambiBt._network import Network  # noqa: E402
@@ -263,6 +271,16 @@ def select_gateway(
     return candidates[0]
 
 
+def resolve_dongle_port(requested: str) -> str:
+    """Resolve '--dongle auto' to the first discovered Casambi dongle or serial port."""
+    if requested.lower() != "auto":
+        return requested
+    ports = discover_dongles()
+    if not ports:
+        raise ConnectionError("No USB serial dongle found for --dongle auto")
+    return ports[0].device
+
+
 async def connect_cached(
     casa: Casambi,
     address: str,
@@ -270,6 +288,11 @@ async def connect_cached(
     buffer: EventBuffer,
     diagnostics: ReceiveDiagnostics | None = None,
     gateway_unit: int | None = None,
+    *,
+    dongle_port: str | None = None,
+    dongle_unit_id: int | None = None,
+    dongle_tx_enabled: bool = False,
+    dongle_ble_adv: bool = False,
 ) -> None:
     """Use cached EVO keys through the library; refresh only public fixture profiles.
 
@@ -293,6 +316,7 @@ async def connect_cached(
     network._networkRevision = profile["revision"]
     network._protocolVersion = profile["protocolVersion"]
     network._grade = profile.get("grade")
+    network._rawNetworkData = raw
     network._unitTypes.clear()
     for item in profile["units"]:
         fixture = await network._fetchUnitInfo(item["type"])
@@ -311,7 +335,52 @@ async def connect_cached(
                 networkGrade=network._grade,
             )
         )
+    unit_by_id = {u.deviceId: u for u in network.units}
+    for cell in profile.get("grid", {}).get("cells", []):
+        if cell.get("type") == 2 and "groupID" in cell:
+            members = [
+                unit_by_id[c["unit"]]
+                for c in cell.get("cells", [])
+                if c.get("unit") in unit_by_id
+            ]
+            network.groups.append(Group(int(cell["groupID"]), cell.get("name", ""), members))
+    for scene in profile.get("scenes", []):
+        if "sceneID" in scene:
+            network.scenes.append(Scene(int(scene["sceneID"]), scene.get("name", "")))
     casa._casaNetwork = network
+    if dongle_port:
+        resolved_port = resolve_dongle_port(dongle_port)
+        buffer.set_status(
+            state="connecting",
+            network=network._networkName,
+            units=len(network.units),
+            message=f"正在打开 nRF52840 RF Mesh Dongle ({resolved_port})…",
+        )
+        casa._casaClient = CasambiDongleClient(
+            resolved_port,
+            casa._dataCallback,
+            casa._disconnectCallback,
+            network,
+            invocationCallback=casa._invocationCallback,
+            receiveDiagnosticCallback=(
+                diagnostics.record if diagnostics is not None else None
+            ),
+            unitId=dongle_unit_id,
+            txEnabled=dongle_tx_enabled,
+            listenBleAdv=dongle_ble_adv,
+        )
+        await casa._connectClient()
+        if diagnostics is not None:
+            diagnostics.record(
+                {
+                    "stage": "connection",
+                    "gateway_unit": casa._casaClient._unit,
+                    "device_protocol": casa._casaClient._deviceProtocolVersion,
+                    "protocol_mode": "mesh_dongle",
+                    "dongle_port": resolved_port,
+                }
+            )
+        return
     buffer.set_status(
         state="scanning",
         network=network._networkName,
@@ -485,6 +554,25 @@ async def main() -> None:
         help="Connect through this same-network EVO node instead of the network endpoint",
     )
     parser.add_argument(
+        "--dongle",
+        help="Use a flashed nRF52840 RF Mesh USB Dongle serial port (or 'auto') instead of Bluetooth",
+    )
+    parser.add_argument(
+        "--dongle-unit-id",
+        type=int,
+        help="Virtual mesh unit ID (1..250) when using --dongle",
+    )
+    parser.add_argument(
+        "--dongle-enable-tx",
+        action="store_true",
+        help="Enable active RF TX on the dongle (demo defaults to passive RX sniffer)",
+    )
+    parser.add_argument(
+        "--dongle-ble-adv",
+        action="store_true",
+        help="Also hop onto BLE advertising channels 37/38/39 when using --dongle",
+    )
+    parser.add_argument(
         "--event-log",
         type=Path,
         default=ROOT / "network-events.jsonl",
@@ -499,6 +587,8 @@ async def main() -> None:
     args = parser.parse_args()
     if args.gateway_unit is not None and not 1 <= args.gateway_unit <= 255:
         parser.error("--gateway-unit must be between 1 and 255")
+    if args.dongle_unit_id is not None and not 1 <= args.dongle_unit_id <= 250:
+        parser.error("--dongle-unit-id must be between 1 and 250")
     for address in args.lan_address:
         lan_ip = ipaddress.IPv4Address(address)
         if not lan_ip.is_private or lan_ip.is_loopback or lan_ip.is_unspecified:
@@ -531,7 +621,11 @@ async def main() -> None:
     casa.registerDisconnectCallback(
         lambda: buffer.set_status(
             state="disconnected",
-            message="蓝牙已断开；现有事件仍可查看和导出。重启 demo 可重新连接。",
+            message=(
+                "RF Mesh Dongle 已断开；现有事件仍可查看和导出。重启 demo 可重新连接。"
+                if args.dongle
+                else "蓝牙已断开；现有事件仍可查看和导出。重启 demo 可重新连接。"
+            ),
         )
     )
     try:
@@ -544,9 +638,18 @@ async def main() -> None:
                     buffer,
                     diagnostics,
                     gateway_unit=args.gateway_unit,
+                    dongle_port=args.dongle,
+                    dongle_unit_id=args.dongle_unit_id,
+                    dongle_tx_enabled=args.dongle_enable_tx,
+                    dongle_ble_adv=args.dongle_ble_adv,
                 )
             buffer.set_status(
-                state="connected", message="已连接本地蓝牙，正在接收真实网络事件。"
+                state="connected",
+                message=(
+                    f"已连接 nRF52840 RF Mesh Dongle ({args.dongle})，正在直收全网 RF 事件。"
+                    if args.dongle
+                    else "已连接本地蓝牙，正在接收真实网络事件。"
+                ),
             )
             print(  # noqa: T201
                 "Connected; live network events are available in the viewer.",
@@ -557,7 +660,11 @@ async def main() -> None:
             # Exception payloads from the existing client can contain cloud responses.
             buffer.set_status(
                 state="failed",
-                message=f"连接失败：{type(error).__name__}。请确认网络在 Mac 蓝牙范围内且缓存可用。",
+                message=(
+                    f"连接失败：{type(error).__name__}。请确认 Dongle 已刷机插入且网络缓存可用。"
+                    if args.dongle
+                    else f"连接失败：{type(error).__name__}。请确认网络在 Mac 蓝牙范围内且缓存可用。"
+                ),
             )
             print(  # noqa: T201
                 f"Connection failed ({type(error).__name__}); viewer remains available.",

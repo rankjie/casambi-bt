@@ -7,11 +7,14 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 
+from unittest.mock import patch
+
 from aiohttp.test_utils import TestClient, TestServer
 from network_events_demo import (
     EventBuffer,
     ReceiveDiagnostics,
     make_app,
+    resolve_dongle_port,
     select_gateway,
 )
 
@@ -94,6 +97,20 @@ class GatewaySelectionTest(unittest.TestCase):
                 "network",
                 2,
             )
+
+    def test_resolve_dongle_port_explicit_and_auto(self) -> None:
+        """Explicit paths pass through; 'auto' picks the first discovered dongle."""
+        self.assertEqual(resolve_dongle_port("/dev/cu.usbmodem1"), "/dev/cu.usbmodem1")
+        with patch(
+            "network_events_demo.discover_dongles",
+            return_value=[SimpleNamespace(device="/dev/cu.usbmodem42")],
+        ):
+            self.assertEqual(resolve_dongle_port("auto"), "/dev/cu.usbmodem42")
+        with (
+            patch("network_events_demo.discover_dongles", return_value=[]),
+            self.assertRaisesRegex(ConnectionError, "No USB serial dongle"),
+        ):
+            resolve_dongle_port("auto")
 
 
 class DemoStreamTest(unittest.IsolatedAsyncioTestCase):

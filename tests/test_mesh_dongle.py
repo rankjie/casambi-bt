@@ -648,7 +648,22 @@ class TestDongleClientAndCasambiEndToEnd(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(switch_events[1]["event"], "button_press")
             self.assertTrue(any(d.get("stage") == "connection" for d in diags))
             self.assertTrue(any(d.get("verified") is False for d in diags))
+            self.assertTrue(
+                any(
+                    d.get("stage") == "evo_receive"
+                    and d.get("rf_rssi_dbm") == -55
+                    and d.get("rf_channel_mhz") == 2419
+                    for d in diags
+                )
+            )
             self.assertGreaterEqual(len(net_events), 3)
+            self.assertTrue(all("rf_rssi_dbm" in ev and "rf_channel_mhz" in ev for ev in net_events))
+            self.assertTrue(
+                any(
+                    ev.get("rf_rssi_dbm") == -61 and ev.get("rf_channel_mhz") == 2419 and ev.get("rf_src_unit") == 10
+                    for ev in net_events
+                )
+            )
 
             # 5) Phase-2 Active TX: setLevel + switchToScene
             await casa.setLevel(u1, 180)

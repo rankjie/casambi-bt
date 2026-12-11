@@ -848,10 +848,12 @@ class Casambi:
             )
 
     def _emitNetworkEvents(self, events: list[dict[str, Any]]) -> None:
+        rf_meta = getattr(self._casaClient, "currentRxMetadata", None)
         for event in events:
+            payload = {**event, **rf_meta} if rf_meta else dict(event)
             for handler in tuple(self._networkEventCallbacks):
                 try:
-                    handler(dict(event))
+                    handler(dict(payload))
                 except Exception:
                     # A consumer failure must not stop delivery to other consumers.
                     self._logger.exception("Exception in network event handler %r", handler)
